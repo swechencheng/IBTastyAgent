@@ -17,8 +17,9 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_WALK_INTERVAL_SECONDS = 1
-# A walk step lives about two intervals plus the 15 s cancel deadline; keep it far
-# below the 15-minute orphan check in execution/entry_watch.py.
+# A walk step lives about two intervals plus the 60 s cancel deadline
+# (CANCEL_CONFIRM_TIMEOUT_SECONDS in ibkr/placer.py); keep it far below the
+# 15-minute orphan check in execution/entry_watch.py.
 MAX_WALK_INTERVAL_SECONDS = 60
 
 

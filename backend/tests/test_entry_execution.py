@@ -17,15 +17,18 @@ from tastyagent.db.session import (
     make_engine,
     session_factory,
 )
+from tastyagent.execution.entry_watch import ENTRY_CHECK_AFTER
 from tastyagent.execution.executor import Executor
 from tastyagent.execution.reconciliation import (
     bind_order,
     prepare_order,
     reconcile_broker_activity,
 )
+from tastyagent.ibkr import placer as placer_module
 from tastyagent.ibkr.placer import IBKRPlacer
 from tastyagent.models import Action, OptionType, Strategy
 from tastyagent.portfolio.ledger import Ledger
+from tastyagent.settings import MAX_WALK_INTERVAL_SECONDS
 from tastyagent.strategy.sizing import effective_buying_power
 
 from .conftest import make_candidate, make_leg
@@ -203,6 +206,42 @@ async def test_refused_cancel_never_stacks_a_second_entry(mock_client):
     assert [t.order.lmtPrice for t in orders] == [-1.05, -1.01]
     assert out.action == "error"
     assert trade.status == TradeStatus.CANCELED
+
+
+def test_walk_step_ends_well_before_the_orphan_check():
+    # A step works one interval, waits for the cancel, and notices it an interval on.
+    step = 2 * MAX_WALK_INTERVAL_SECONDS + placer_module.CANCEL_CONFIRM_TIMEOUT_SECONDS
+    assert step < ENTRY_CHECK_AFTER.total_seconds() / 2
+
+
+async def test_walk_stops_when_ib_does_not_confirm_the_cancel_in_time(
+    mock_client, monkeypatch
+):
+    """Past the deadline the walk leaves the order to reconciliation; it never prices
+    a second order next to one IB may still be working."""
+    monkeypatch.setattr(placer_module, "CANCEL_CONFIRM_TIMEOUT_SECONDS", 0.2)
+    ledger, trade = setup_lot()
+    orders = mock_submissions(mock_client)
+    late_confirmations = []
+
+    def cancel(order):
+        orders[-1].orderStatus.status = "PendingCancel"
+        late_confirmations.append(
+            asyncio.get_running_loop().call_later(
+                1.0, setattr, orders[-1].orderStatus, "status", "Cancelled"
+            )
+        )
+
+    mock_client.trading_ib.cancelOrder.side_effect = cancel
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    out = await Executor(ledger, TradingMode.SANDBOX, placer)._place(trade)
+    for handle in late_confirmations:
+        handle.cancel()
+
+    assert out.action == "error"
+    assert len(orders) == 1
+    assert trade.status == TradeStatus.WORKING
 
 
 async def test_unacknowledged_tp_is_never_submitted_twice(mock_client):

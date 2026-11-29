@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 # that the journal needs to verify the lot. Poll for them before giving up.
 EXECUTION_WAIT_SECONDS = 15.0
 EXECUTION_POLL_SECONDS = 0.5
+# How long the walk waits for IB to confirm a cancel before it stops pricing and
+# leaves the order to reconciliation. Sandbox cancels took up to 15 s to confirm.
+CANCEL_CONFIRM_TIMEOUT_SECONDS = 60
 
 _LEG_ACTION_MAP = {
     "sell_to_open": "SELL",
@@ -436,7 +439,9 @@ class IBKRPlacer:
                         raise RuntimeError("Entry cancellation unconfirmed; awaiting broker reconciliation")
                     continue
                 self.ib.cancelOrder(order)
-                cancel_deadline = asyncio.get_running_loop().time() + 15
+                cancel_deadline = (
+                    asyncio.get_running_loop().time() + CANCEL_CONFIRM_TIMEOUT_SECONDS
+                )
 
         except asyncio.CancelledError:
             logger.warning(
