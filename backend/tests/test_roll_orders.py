@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ib_async import ComboLeg, Contract, LimitOrder, Option, OrderStatus, Trade
+from ib_async import IB, ComboLeg, Contract, LimitOrder, Option, OrderStatus, Trade
 
 from tastyagent.execution.roll_orders import (
     RollBlocked,
@@ -170,6 +170,33 @@ async def test_fill_while_cancel_pending_blocks_next_order():
     placer.ib.cancelOrder.side_effect = crossed
     with pytest.raises(RollBlocked, match="filled"):
         await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_tp_fill_racing_a_refused_cancel_never_sends_the_close():
+    """IB answers a cancel that crossed the fill with 10148 "state: Filled" before the
+    Filled status. Read as Cancelled, the TP looks gone without fills, and the close
+    would open the reverse position."""
+    placer, old, p = await close_fixture()
+    tp = native_tp(placer, old)
+    wrapper = IB().wrapper  # broker messages go through ib_async's own handlers
+    wrapper.trades[(wrapper.clientId, tp.order.orderId)] = tp
+
+    def cancel(order):
+        tp.orderStatus.status = "PendingCancel"  # what IB.cancelOrder sets
+        wrapper.error(
+            order.orderId,
+            10148,
+            f"OrderId {order.orderId} that needs to be cancelled cannot be cancelled, "
+            "state: Filled.",
+            "",
+        )
+
+    placer.ib.reqAllOpenOrdersAsync.side_effect = [[tp], []]  # filled: no longer open
+    placer.ib.cancelOrder.side_effect = cancel
+
+    with pytest.raises(RollBlocked):
+        await submit_prepared_order(placer, old, p, timeout=0.05)
     placer.ib.placeOrder.assert_not_called()
 
 

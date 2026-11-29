@@ -47,6 +47,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BACKEND_DIR / ".env", override=True)
 
 from ib_async import IB, MarketOrder, Trade  # noqa: E402
+import tastyagent.ibkr  # noqa: F401  (ib_async order-status patches)
 from tastyagent.settings import load_settings  # noqa: E402
 
 logging.basicConfig(

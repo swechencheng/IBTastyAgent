@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from ib_async import CommissionReport, Execution, Fill, OrderStatus
+from ib_async import IB, CommissionReport, Execution, Fill, OrderStatus
+from ib_async import Trade as BrokerTrade
 from sqlalchemy import select
 
 from tastyagent.config import TradingMode
@@ -142,6 +143,66 @@ async def test_fill_racing_cancel_requires_execution_before_open(mock_client, qu
     assert orders[-1].order.orderRef.startswith("TastyAgent_TP_")
     assert await placer.attach_take_profit(trade) == str(orders[-1].order.orderId)
     assert len(orders) == 2
+
+
+async def test_refused_cancel_never_stacks_a_second_entry(mock_client):
+    """IB can refuse a cancel (161, or 10148 "state: PendingCancel") and keep working
+    the order. The walk may price again only once IB reports the old order cancelled;
+    on a false Cancelled both orders can fill (xiaoxiao_opt_strat, 2026-11-24).
+    """
+    ledger, trade = setup_lot()
+    wrapper = IB().wrapper  # broker messages go through ib_async's own handlers
+    working_at_ib: dict[int, bool] = {}
+    stacked: list[int] = []
+    orders = []
+
+    def confirm(order_id):
+        working_at_ib[order_id] = False
+        wrapper.orderStatus(
+            order_id, "Cancelled", 0.0, 2.0, 0.0, 1000 + order_id, 0, 0.0,
+            wrapper.clientId, "",
+        )
+
+    def place(contract, order):
+        stacked.extend(i for i, working in working_at_ib.items() if working)
+        order.orderId = 100 + len(orders)
+        order.permId = 1000 + order.orderId
+        placed = BrokerTrade(
+            contract, order, OrderStatus(orderId=order.orderId, status="Submitted")
+        )
+        wrapper.trades[(wrapper.clientId, order.orderId)] = placed
+        working_at_ib[order.orderId] = True
+        orders.append(placed)
+        return placed
+
+    def cancel(order):
+        if order.orderId != 100:
+            confirm(order.orderId)
+            return
+        orders[0].orderStatus.status = "PendingCancel"  # what IB.cancelOrder sets
+        wrapper.error(
+            100,
+            161,
+            "Cancel attempted when order is not in a cancellable state.  Order permId =1100",
+            "",
+        )
+        asyncio.get_running_loop().call_later(0.3, confirm, 100)
+
+    mock_client.trading_ib.placeOrder.side_effect = place
+    mock_client.trading_ib.cancelOrder.side_effect = cancel
+    placer = IBKRPlacer(
+        mock_client,
+        walk_interval=0,
+        walk_step=0.10,
+        index_call_min_credit_width_ratio=0.201,
+    )
+
+    out = await Executor(ledger, TradingMode.SANDBOX, placer)._place(trade)
+
+    assert stacked == []
+    assert [t.order.lmtPrice for t in orders] == [-1.05, -1.01]
+    assert out.action == "error"
+    assert trade.status == TradeStatus.CANCELED
 
 
 async def test_unacknowledged_tp_is_never_submitted_twice(mock_client):

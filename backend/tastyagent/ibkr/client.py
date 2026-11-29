@@ -5,7 +5,7 @@ Supports dual-gateway configurations:
 2. Market Data Session: connected to IBKR_DATA_HOST:IBKR_DATA_PORT (streams real-time Greeks,
    runs market scanners, and pulls historical IV).
 
-Includes monkey-patching for ib_async wrapper to prevent KeyError on late contract details.
+The ib_async protocol patches (ib_patches.py) are installed when this package is imported.
 """
 
 from __future__ import annotations
@@ -17,24 +17,10 @@ from typing import Any, Optional
 import weakref
 
 from ib_async import IB
-import ib_async.wrapper
 
 from ..settings import Settings
 
 logger = logging.getLogger(__name__)
-
-# Monkey-patch ib_async wrapper to ignore contract details when reqId is already cleared
-# (prevents KeyError on delayed responses after timeouts/disconnects).
-_orig_contractDetails = ib_async.wrapper.Wrapper.contractDetails
-
-
-def _patched_contractDetails(self, reqId: int, contractDetails):
-    if reqId not in self._results:
-        return
-    _orig_contractDetails(self, reqId, contractDetails)
-
-
-ib_async.wrapper.Wrapper.contractDetails = _patched_contractDetails
 
 
 @dataclass
