@@ -27,6 +27,8 @@ from .conftest import make_candidate
 
 ACCOUNT = "paper-test"
 NOW = datetime(2026, 11, 30, 15, 0, tzinfo=UTC)
+# The test process "started" before every entry unless a test models a restart.
+PROCESS_STARTED = NOW - timedelta(hours=1)
 ABANDONED = timedelta(minutes=20)
 
 
@@ -112,6 +114,8 @@ def order_checks(ledger, trade):
 
 
 async def check(ledger, ib, positions=(), *, verified=True, **kwargs):
+    # Pin the process start as well as the clock: by default the real start time
+    # decides which entries count as left by an earlier process.
     return await check_unresolved_entries(
         ledger,
         ib,
@@ -120,7 +124,7 @@ async def check(ledger, ib, positions=(), *, verified=True, **kwargs):
         list(positions),
         executions_verified=verified,
         now=NOW,
-        **kwargs,
+        **{"unmanaged_before": PROCESS_STARTED, **kwargs},
     )
 
 
