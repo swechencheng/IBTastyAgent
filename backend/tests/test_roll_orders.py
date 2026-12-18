@@ -1,18 +1,41 @@
-from datetime import date
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from ib_async import IB, ComboLeg, Contract, LimitOrder, Option, OrderStatus, Trade
+from ib_async import (
+    IB,
+    ComboLeg,
+    CommissionReport,
+    Contract,
+    Execution,
+    Fill,
+    LimitOrder,
+    Option,
+    OrderStatus,
+    Trade,
+)
+from sqlalchemy import select
 
+from tastyagent.config import TradingMode
+from tastyagent.db.models import ExecutionOrder, TradeStatus
+from tastyagent.db.session import in_memory_session
+from tastyagent.execution import roll_orders
+from tastyagent.execution.reconciliation import pending_order
 from tastyagent.execution.roll_orders import (
     RollBlocked,
     UnsupportedRoll,
     prepare_close_order,
     prepare_roll_order,
+    roll_walk_credits,
     submit_prepared_order,
+    walk_roll_order,
 )
-from tastyagent.models import Action, Leg, OptionType
+from tastyagent.models import Action, Leg, OptionType, Strategy
+from tastyagent.portfolio.ledger import Ledger
+
+from .conftest import make_candidate
 
 
 def position(symbol, strikes, units=1, trade_id=6, expiry=date(2026, 12, 18)):
@@ -264,3 +287,275 @@ async def test_acknowledged_close_is_a_positive_debit_for_short_single_leg():
         prepared.order.totalQuantity,
         prepared.order.lmtPrice,
     ) == ("BUY", 3, 0.50)
+
+
+def _ic_candidate(symbol: str, strikes: tuple[float, float, float, float], credit: float):
+    expiry = date(2027, 1, 15)
+    legs = (
+        Leg(OptionType.PUT, strikes[0], expiry, Action.SELL_TO_OPEN, 1),
+        Leg(OptionType.PUT, strikes[1], expiry, Action.BUY_TO_OPEN, 1),
+        Leg(OptionType.CALL, strikes[2], expiry, Action.SELL_TO_OPEN, 1),
+        Leg(OptionType.CALL, strikes[3], expiry, Action.BUY_TO_OPEN, 1),
+    )
+    return make_candidate(
+        symbol=symbol,
+        strategy=Strategy.IRON_CONDOR,
+        legs=legs,
+        net_credit=credit,
+        max_profit=credit,
+        max_loss=1000.0 - credit,
+        buying_power_reduction=1000.0 - credit,
+    )
+
+
+def test_roll_walk_credits_steps_from_mid_to_ninety_percent_floor():
+    cand = _ic_candidate("NVDA", (145, 135, 165, 170), credit=350.0)
+    rungs = roll_walk_credits(cand, exit_debit_total=275.0, contracts=1, walk_step=0.03)
+    assert rungs == [Decimal("0.75"), Decimal("0.72"), Decimal("0.69"), Decimal("0.68")]
+
+
+async def test_walk_roll_order_steps_to_floor_and_releases_management_slot_on_no_fill():
+    ledger = Ledger(in_memory_session())
+    orig_cand = _ic_candidate("NVDA", (145, 135, 170, 175), credit=415.0)
+    target_cand = _ic_candidate("NVDA", (145, 135, 165, 170), credit=350.0)
+    trade = ledger.record_planned(orig_cand, 1, "open ic", TradingMode.SANDBOX)
+    trade.execution_verified = True
+    trade.tp_order_id = "9"
+    ledger.mark_open(trade)
+    ledger.s.commit()
+
+    placer, _ = fake_placer()
+    placer.walk_step = 0.03
+    placer.walk_interval = 0
+    placer.execution_wait = 0.0
+    placer.ib.fills.return_value = []
+
+    tp = native_tp(placer, trade, ref=f"TastyAgent_TP_{trade.id}")
+    tp_live = [tp]
+    placed_orders = []
+
+    def open_orders():
+        return list(tp_live)
+
+    placer.ib.reqAllOpenOrdersAsync = AsyncMock(side_effect=open_orders)
+
+    def place(contract, order):
+        order.orderId = 500 + len(placed_orders)
+        order.permId = 8000 + order.orderId
+        bt = SimpleNamespace(
+            contract=contract,
+            order=order,
+            orderStatus=OrderStatus(status="Submitted", filled=0),
+            fills=[],
+            log=[],
+        )
+        placed_orders.append(bt)
+        return bt
+
+    def cancel(order):
+        if order.orderId == tp.order.orderId:
+            tp.orderStatus.status = "Cancelled"
+            tp_live.clear()
+            return
+        for bt in placed_orders:
+            if bt.order.orderId == order.orderId:
+                bt.orderStatus.status = "Cancelled"
+
+    placer.ib.placeOrder.side_effect = place
+    placer.ib.cancelOrder.side_effect = cancel
+
+    with pytest.raises(RollBlocked, match=r"No roll fill at minimum credit \$0\.68"):
+        await walk_roll_order(
+            ledger,
+            placer,
+            trade,
+            target_cand,
+            exit_debit_total=275.0,
+            reason="untested",
+            account="paper",
+            mode=TradingMode.SANDBOX,
+        )
+
+    assert [bt.order.lmtPrice for bt in placed_orders] == [-0.75, -0.72, -0.69, -0.68]
+    assert trade.tp_order_id is None
+    intents = list(ledger.s.scalars(select(ExecutionOrder).order_by(ExecutionOrder.id)))
+    assert len(intents) == 4
+    assert all(i.terminal and i.status == "Cancelled" and i.management_slot is None for i in intents)
+    assert pending_order(ledger, trade.id) is None
+
+
+async def test_walk_roll_order_settles_when_an_intermediate_rung_fills():
+    ledger = Ledger(in_memory_session())
+    orig_cand = _ic_candidate("NVDA", (145, 135, 170, 175), credit=415.0)
+    target_cand = _ic_candidate("NVDA", (145, 135, 165, 170), credit=350.0)
+    trade = ledger.record_planned(orig_cand, 1, "open ic", TradingMode.SANDBOX)
+    trade.execution_verified = True
+    ledger.mark_open(trade)
+    ledger.s.commit()
+
+    placer, opts = fake_placer()
+    placer.walk_step = 0.03
+    placer.walk_interval = 0
+    placer.execution_wait = 0.1
+    placer.ib.fills.return_value = []
+    placed_orders = []
+
+    def place(contract, order):
+        order.orderId = 600 + len(placed_orders)
+        order.permId = 9000 + order.orderId
+        is_second = len(placed_orders) == 1
+        bt = SimpleNamespace(
+            contract=contract,
+            order=order,
+            orderStatus=OrderStatus(
+                status="Filled" if is_second else "Submitted",
+                filled=1 if is_second else 0,
+            ),
+            fills=[],
+            log=[],
+        )
+        if is_second:
+            now = datetime.now(UTC)
+            exec_obj = Execution(
+                execId="roll-fill-bag",
+                acctNumber="paper",
+                permId=order.permId,
+                orderRef=order.orderRef,
+                shares=1,
+                side="BOT",
+                price=-0.72,
+                time=now,
+            )
+            bt.fills.append(
+                Fill(
+                    contract,
+                    exec_obj,
+                    CommissionReport(execId=exec_obj.execId, commission=1.50, currency="USD"),
+                    now,
+                )
+            )
+        placed_orders.append(bt)
+        return bt
+
+    placer.ib.placeOrder.side_effect = place
+    placer.ib.cancelOrder.side_effect = lambda o: setattr(
+        placed_orders[-1].orderStatus, "status", "Cancelled"
+    )
+
+    filled_ref = await walk_roll_order(
+        ledger,
+        placer,
+        trade,
+        target_cand,
+        exit_debit_total=275.0,
+        reason="untested",
+        account="paper",
+        mode=TradingMode.SANDBOX,
+    )
+
+    assert [bt.order.lmtPrice for bt in placed_orders] == [-0.75, -0.72]
+    assert filled_ref == placed_orders[1].order.orderRef
+    assert pending_order(ledger, trade.id) is None
+    assert trade.status is TradeStatus.CLOSED and trade.basis_transferred
+    open_lots = ledger.open_trades()
+    assert len(open_lots) == 1 and open_lots[0].id != trade.id
+    assert open_lots[0].entry_credit == 415.0 + 72.0
+
+
+async def test_walk_roll_order_stops_without_stacking_when_cancel_unconfirmed():
+    ledger = Ledger(in_memory_session())
+    orig_cand = _ic_candidate("NVDA", (145, 135, 170, 175), credit=415.0)
+    target_cand = _ic_candidate("NVDA", (145, 135, 165, 170), credit=350.0)
+    trade = ledger.record_planned(orig_cand, 1, "open ic", TradingMode.SANDBOX)
+    trade.execution_verified = True
+    ledger.mark_open(trade)
+    ledger.s.commit()
+
+    placer, _ = fake_placer()
+    placer.walk_step = 0.03
+    placer.walk_interval = 0
+    placer.ib.fills.return_value = []
+    placed = []
+
+    def place(contract, order):
+        order.orderId = 700 + len(placed)
+        order.permId = 9500 + order.orderId
+        bt = SimpleNamespace(
+            contract=contract,
+            order=order,
+            orderStatus=OrderStatus(status="Submitted", filled=0),
+            fills=[],
+            log=[],
+        )
+        placed.append(bt)
+        return bt
+
+    placer.ib.placeOrder.side_effect = place
+
+    with pytest.raises(RollBlocked, match="cancellation unconfirmed"):
+        await walk_roll_order(
+            ledger,
+            placer,
+            trade,
+            target_cand,
+            exit_debit_total=275.0,
+            reason="untested",
+            account="paper",
+            mode=TradingMode.SANDBOX,
+            cancel_timeout=0.02,
+        )
+
+    assert len(placed) == 1
+    assert pending_order(ledger, trade.id) is not None
+
+
+async def test_walk_roll_order_stops_when_market_closes_mid_walk(monkeypatch):
+    ledger = Ledger(in_memory_session())
+    orig_cand = _ic_candidate("NVDA", (145, 135, 170, 175), credit=415.0)
+    target_cand = _ic_candidate("NVDA", (145, 135, 165, 170), credit=350.0)
+    trade = ledger.record_planned(orig_cand, 1, "open ic", TradingMode.SANDBOX)
+    trade.execution_verified = True
+    ledger.mark_open(trade)
+    ledger.s.commit()
+
+    placer, _ = fake_placer()
+    placer.walk_step = 0.03
+    placer.walk_interval = 0
+    placer.ib.fills.return_value = []
+    placed = []
+
+    def place(contract, order):
+        order.orderId = 750 + len(placed)
+        order.permId = 9600 + order.orderId
+        bt = SimpleNamespace(
+            contract=contract,
+            order=order,
+            orderStatus=OrderStatus(status="Submitted", filled=0),
+            fills=[],
+            log=[],
+        )
+        placed.append(bt)
+        return bt
+
+    def cancel(order):
+        placed[-1].orderStatus.status = "Cancelled"
+        monkeypatch.setattr(roll_orders, "is_market_open", lambda: False)
+
+    placer.ib.placeOrder.side_effect = place
+    placer.ib.cancelOrder.side_effect = cancel
+
+    with pytest.raises(RollBlocked, match="Market closed during the roll walk"):
+        await walk_roll_order(
+            ledger,
+            placer,
+            trade,
+            target_cand,
+            exit_debit_total=275.0,
+            reason="untested",
+            account="paper",
+            mode=TradingMode.SANDBOX,
+        )
+
+    assert len(placed) == 1
+    assert pending_order(ledger, trade.id) is None
+

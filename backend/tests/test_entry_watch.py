@@ -17,6 +17,7 @@ from tastyagent.execution.entry_watch import check_unresolved_entries
 from tastyagent.execution.reconciliation import (
     bind_order,
     outstanding_tp_ref,
+    pending_order,
     prepare_order,
 )
 from tastyagent.execution.tracker import sync_positions_and_marks
@@ -487,3 +488,108 @@ async def test_sync_skips_the_check_on_a_session_without_the_account():
     # Assert
     assert not intent.terminal
     assert trade.status is TradeStatus.WORKING
+
+
+def abandoned_management(
+    ledger, kind="roll", *, age=ABANDONED, order_id=2901, now=NOW
+):
+    """An OPEN lot with a roll or close intent whose management slot is still held."""
+    cand = make_candidate(symbol="NVDA")
+    trade = ledger.record_planned(cand, 1, "test", TradingMode.SANDBOX)
+    trade.execution_verified = True
+    ledger.mark_open(trade)
+    ledger.s.commit()
+    replacement = make_candidate(symbol="NVDA", net_credit=3.10) if kind == "roll" else None
+    intent = prepare_order(
+        ledger,
+        trade,
+        kind,
+        account=ACCOUNT,
+        replacement=replacement,
+        reason="untested" if kind == "roll" else "Defensive close",
+    )
+    if order_id is not None:
+        bind_order(
+            ledger,
+            intent,
+            order_id=order_id,
+            perm_id=90_000 + order_id,
+            status="Submitted",
+        )
+    intent.created_at = (now - age).replace(tzinfo=None)
+    ledger.s.commit()
+    return trade, intent
+
+
+@pytest.mark.parametrize("kind", ["roll", "close"])
+async def test_cancels_a_roll_or_close_order_still_working_after_15_minutes(kind):
+    ledger = Ledger(in_memory_session())
+    trade, intent = abandoned_management(ledger, kind)
+    live = broker_order(intent, "Submitted")
+    ib = broker(open_orders=[live])
+
+    settled = await check(ledger, ib)
+
+    assert settled == 0
+    ib.cancelOrder.assert_called_once_with(live.order)
+    assert not intent.terminal
+    assert pending_order(ledger, trade.id) is intent
+    assert any("cancel sent" in detail for detail in order_checks(ledger, trade))
+
+
+@pytest.mark.parametrize("kind", ["roll", "close"])
+async def test_settles_a_cancelled_roll_or_close_and_releases_management_slot(kind):
+    ledger = Ledger(in_memory_session())
+    trade, intent = abandoned_management(ledger, kind)
+    ib = broker(completed=[broker_order(intent, "Cancelled", filled=0.0)])
+
+    settled = await check(ledger, ib)
+
+    assert settled == 1
+    assert intent.terminal and intent.status == "Cancelled"
+    assert intent.management_slot is None
+    assert pending_order(ledger, trade.id) is None
+    ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["roll", "close"])
+async def test_clears_a_same_day_unknown_roll_or_close_while_all_legs_are_held(kind):
+    ledger = Ledger(in_memory_session())
+    trade, intent = abandoned_management(ledger, kind, order_id=None)
+    held = [position_on(trade, leg) for leg in trade.legs]
+
+    settled = await check(ledger, broker(), held)
+
+    assert settled == 1
+    assert intent.terminal and intent.status == "NotFound"
+    assert intent.management_slot is None
+    assert pending_order(ledger, trade.id) is None
+
+
+@pytest.mark.parametrize("kind", ["roll", "close"])
+async def test_keeps_an_unknown_roll_or_close_from_an_earlier_day_for_review(kind):
+    ledger = Ledger(in_memory_session())
+    trade, intent = abandoned_management(ledger, kind, age=timedelta(days=3))
+    held = [position_on(trade, leg) for leg in trade.legs]
+
+    settled = await check(ledger, broker(), held)
+
+    assert settled == 0
+    assert not intent.terminal
+    assert intent.management_slot == trade.id
+    assert any("needs review" in detail for detail in order_checks(ledger, trade))
+
+
+@pytest.mark.parametrize("kind", ["roll", "close"])
+async def test_keeps_an_unknown_roll_or_close_when_legs_missing_or_unverified(kind):
+    ledger = Ledger(in_memory_session())
+    trade, intent = abandoned_management(ledger, kind)
+    partial_held = [position_on(trade, trade.legs[0])]
+
+    assert await check(ledger, broker(), partial_held) == 0
+    assert not intent.terminal and intent.management_slot == trade.id
+
+    all_held = [position_on(trade, leg) for leg in trade.legs]
+    assert await check(ledger, broker(), all_held, verified=False) == 0
+    assert not intent.terminal and intent.management_slot == trade.id
+

@@ -1,4 +1,4 @@
-"""Resolve entry orders the placer stopped managing.
+"""Resolve entry and exit/roll orders the placer stopped managing.
 
 The placer gives up on an order when IB does not confirm a cancel in time, or
 when ``placeOrder`` fails after the order was journaled. The intent then stays
@@ -6,10 +6,10 @@ non-terminal. Fifteen minutes after placement (at once for intents journaled
 before this process started) this check asks IB directly: an order that is still
 working is canceled, a finished order is settled from IB's own status, and an
 order IB never saw is treated as unfilled only on strong evidence (same ET day,
-a fresh execution history, none of its legs held). A take-profit IB never
-acknowledged blocks every later TP; it is bound when IB has it working and
-cleared when IB never saw it while the lot is still held, never canceled.
-Anything else is recorded for review.
+a fresh execution history, and position legs consistent with zero fills). A
+take-profit IB never acknowledged blocks every later TP; it is bound when IB has
+it working and cleared when IB never saw it while the lot is still held, never
+canceled. Anything else is recorded for review.
 """
 
 from __future__ import annotations
@@ -114,6 +114,8 @@ def _resolve(ledger: Any, ib: Any, intent: ExecutionOrder, evidence: Any) -> int
     """Act on one unresolved intent; return 1 when it was settled."""
     if intent.kind == "tp":
         return _resolve_tp(ledger, intent, evidence)
+    if intent.kind in ("roll", "close"):
+        return _resolve_management(ledger, ib, intent, evidence)
     trade = ledger.get(intent.trade_id)
     broker = evidence.views.get(intent.order_ref)
     status = broker.orderStatus.status if broker is not None else ""
@@ -140,6 +142,60 @@ def _resolve(ledger: Any, ib: Any, intent: ExecutionOrder, evidence: Any) -> int
         f"{status or 'unknown'}, outcome unverified",
     )
     return 0
+
+
+def _resolve_management(
+    ledger: Any, ib: Any, intent: ExecutionOrder, evidence: Any
+) -> int:
+    """Settle or cancel an abandoned roll/close intent holding a management slot."""
+    label = "Roll" if intent.kind == "roll" else "Close"
+    trade = ledger.get(intent.trade_id)
+    broker = evidence.views.get(intent.order_ref)
+    status = broker.orderStatus.status if broker is not None else ""
+    if status in ACTIVE_STATUSES:
+        ib.cancelOrder(broker.order)
+        _note(
+            ledger,
+            trade,
+            intent,
+            "cancel",
+            f"{label} order {intent.order_ref} still {status} after placement "
+            "stopped; cancel sent",
+        )
+        return 0
+    if broker is None and _management_provably_unfilled(intent, trade, evidence):
+        intent.status, intent.terminal, intent.management_slot = "NotFound", True, None
+        ledger.s.commit()
+        ledger.record_event(
+            trade,
+            "order_check",
+            f"{label} order {intent.order_ref} unknown at IB (no open or completed "
+            "order, no executions) while position legs are still held; treated as unfilled",
+        )
+        return 1
+    _note(
+        ledger,
+        trade,
+        intent,
+        "review",
+        f"{label} order {intent.order_ref} needs review: IB status "
+        f"{status or 'unknown'}, outcome unverified",
+    )
+    return 0
+
+
+def _management_provably_unfilled(
+    intent: ExecutionOrder, trade: Trade, evidence: Any
+) -> bool:
+    """Only clear an unknown roll/close on the same ET day while all original legs remain held."""
+    return (
+        evidence.verified
+        and intent.order_ref not in evidence.executed
+        and not intent.applied
+        and trade.status is TradeStatus.OPEN
+        and _created_on(intent, evidence.today)
+        and _holds_all_legs(trade, evidence.positions)
+    )
 
 
 def _provably_unfilled(intent: ExecutionOrder, trade: Trade, evidence: Any) -> bool:
@@ -211,7 +267,7 @@ def _created_on(intent: ExecutionOrder, day: Any) -> bool:
 
 
 def _stale_intents(ledger: Any, account: str, cutoff: datetime) -> list[ExecutionOrder]:
-    """Open entry intents, and take-profits IB never acknowledged."""
+    """Open entry/roll/close intents, and take-profits IB never acknowledged."""
     entry = and_(
         ExecutionOrder.kind == "entry",
         Trade.status.in_((TradeStatus.WORKING, TradeStatus.OPEN)),
@@ -220,6 +276,10 @@ def _stale_intents(ledger: Any, account: str, cutoff: datetime) -> list[Executio
         ExecutionOrder.kind == "tp",
         ExecutionOrder.order_id.is_(None),
         Trade.status == TradeStatus.OPEN,
+    )
+    management = and_(
+        ExecutionOrder.kind.in_(("roll", "close")),
+        Trade.status.in_((TradeStatus.OPEN, TradeStatus.CLOSED)),
     )
     return list(
         ledger.s.scalars(
@@ -230,7 +290,7 @@ def _stale_intents(ledger: Any, account: str, cutoff: datetime) -> list[Executio
                 ExecutionOrder.account == account,
                 ExecutionOrder.created_at
                 <= cutoff.astimezone(UTC).replace(tzinfo=None),
-                or_(entry, unacknowledged_tp),
+                or_(entry, unacknowledged_tp, management),
             )
         )
     )

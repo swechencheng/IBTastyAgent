@@ -796,6 +796,17 @@ async def run_one_cycle(
             )
 
         async def submit_management(trade, mark_cost, reason, replacement=None, staged=None):
+            if replacement is not None and staged is None:
+                return await roll_orders.walk_roll_order(
+                    ledger,
+                    placer,
+                    trade,
+                    replacement,
+                    mark_cost,
+                    reason=reason,
+                    account=account,
+                    mode=runtime.mode,
+                )
             from uuid import uuid4
             kind = "roll" if replacement else "close"
             ref = f"TastyAgent_{kind.upper()}_{trade.id}_{uuid4().hex}"

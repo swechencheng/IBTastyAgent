@@ -6,8 +6,10 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
+import math
 from time import monotonic
-from typing import Callable
+from typing import Any, Callable
+from uuid import uuid4
 
 from ib_async import Contract, Order
 from ib_async import Trade as BrokerTrade
@@ -15,9 +17,22 @@ from ib_async import Trade as BrokerTrade
 from ..db.models import Trade
 from ..ibkr.client import order_lookup_lock
 from ..ibkr.orders import build_opening_credit_order, build_trade_contract
-from ..ibkr.placer import IBKRPlacer
+from ..ibkr.placer import (
+    CANCEL_CONFIRM_TIMEOUT_SECONDS,
+    EXECUTION_POLL_SECONDS,
+    EXECUTION_WAIT_SECONDS,
+    IBKRPlacer,
+)
 from ..models import Action, CandidateTrade
-from .reconciliation import broker_account
+from ..scheduler import is_market_open
+from .reconciliation import (
+    CANCELLED,
+    bind_order,
+    broker_account,
+    outstanding_tp_ref,
+    prepare_order,
+    reconcile_broker_activity,
+)
 
 
 class RollBlocked(RuntimeError):
@@ -118,6 +133,55 @@ def _priced_order(placer, trade, contract, single_change, cash, order_ref):
     return PreparedOrder(contract, order, float(cash))
 
 
+def roll_credit_bounds(
+    candidate: CandidateTrade,
+    exit_debit_total: float,
+    contracts: int,
+    *,
+    min_credit_per_share: float = 0.0,
+) -> tuple[Decimal, Decimal]:
+    """Return ``(start_credit, floor_credit)`` per share, rounded up to whole cents."""
+    if contracts <= 0:
+        raise RollBlocked("The original position has no tradable quantity")
+    mid = (
+        _money(candidate.net_credit) - _money(exit_debit_total) / contracts
+    ) / 100
+    if mid <= 0:
+        raise RollBlocked("The adjustment has no positive net credit")
+    floor = max(mid * Decimal("0.90"), _money(min_credit_per_share)).quantize(
+        Decimal("0.01"), rounding=ROUND_CEILING
+    )
+    start = max(mid.quantize(Decimal("0.01"), rounding=ROUND_CEILING), floor)
+    return start, floor
+
+
+def roll_walk_credits(
+    candidate: CandidateTrade,
+    exit_debit_total: float,
+    contracts: int,
+    walk_step: float = 0.01,
+    *,
+    min_credit_per_share: float = 0.0,
+) -> list[Decimal]:
+    """Descending per-share credit rungs from combo mid down to the 90%-mid floor."""
+    if not math.isfinite(walk_step) or walk_step < 0.01:
+        raise RollBlocked("Roll walk step must be at least one penny")
+    start, floor = roll_credit_bounds(
+        candidate,
+        exit_debit_total,
+        contracts,
+        min_credit_per_share=min_credit_per_share,
+    )
+    step = _money(walk_step).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    credits: list[Decimal] = []
+    current = start
+    while current > floor:
+        credits.append(current)
+        current = max(floor, (current - step).quantize(Decimal("0.01")))
+    credits.append(floor)
+    return credits
+
+
 async def prepare_roll_order(
     placer: IBKRPlacer,
     trade: Trade,
@@ -126,18 +190,26 @@ async def prepare_roll_order(
     *,
     order_ref: str,
     min_credit_per_share: float = 0.0,
+    credit_per_share: float | Decimal | None = None,
 ) -> PreparedOrder:
     if candidate.symbol != trade.symbol or trade.contracts <= 0:
         raise RollBlocked(
             "Original and target must have the same symbol and positive size"
         )
-    mid = (
-        _money(candidate.net_credit) - _money(exit_debit_total) / trade.contracts
-    ) / 100
-    if mid <= 0:
-        raise RollBlocked("The adjustment has no positive net credit")
-    floor = max(mid * Decimal("0.90"), _money(min_credit_per_share))
-    limit = floor.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    _, floor = roll_credit_bounds(
+        candidate,
+        exit_debit_total,
+        trade.contracts,
+        min_credit_per_share=min_credit_per_share,
+    )
+    if credit_per_share is None:
+        limit = floor
+    else:
+        limit = _money(credit_per_share).quantize(
+            Decimal("0.01"), rounding=ROUND_CEILING
+        )
+        if limit < floor:
+            raise RollBlocked("Roll credit is below the defended floor")
     contract, change = await _difference(placer, trade, candidate)
     return _priced_order(placer, trade, contract, change, limit, order_ref)
 
@@ -295,3 +367,252 @@ async def submit_prepared_order(
     if known and on_tp_cancelled is not None:
         on_tp_cancelled(known[0])
     return ib.placeOrder(prepared.contract, prepared.order)
+
+
+async def walk_roll_order(
+    ledger: Any,
+    placer: IBKRPlacer,
+    trade: Trade,
+    candidate: CandidateTrade,
+    exit_debit_total: float,
+    *,
+    reason: str,
+    account: str,
+    mode: Any = None,
+    min_credit_per_share: float = 0.0,
+    cancel_timeout: float | None = None,
+) -> str:
+    """Walk an atomic credit roll from combo mid down to its 90%-mid floor.
+
+    Each step submits a fresh DAY combo order and, if unfilled after
+    ``placer.walk_interval`` seconds, cancels it and waits up to
+    ``CANCEL_CONFIRM_TIMEOUT_SECONDS`` for IB confirmation before either stepping
+    down 1 tick or releasing ``management_slot`` cleanly at the floor.
+    """
+    if candidate.symbol != trade.symbol or trade.contracts <= 0:
+        raise RollBlocked(
+            "Original and target must have the same symbol and positive size"
+        )
+    walk_step = float(getattr(placer, "walk_step", 0.01))
+    walk_interval = float(getattr(placer, "walk_interval", 5))
+    execution_wait = float(
+        getattr(placer, "execution_wait", EXECUTION_WAIT_SECONDS)
+    )
+    confirm_limit = (
+        CANCEL_CONFIRM_TIMEOUT_SECONDS
+        if cancel_timeout is None
+        else float(cancel_timeout)
+    )
+
+    credits = roll_walk_credits(
+        candidate,
+        exit_debit_total,
+        trade.contracts,
+        walk_step,
+        min_credit_per_share=min_credit_per_share,
+    )
+    contract, change = await _difference(placer, trade, candidate)
+    ib = placer.ib
+    last_cancelled_tp_id: str | None = None
+
+    async def _await_verified_roll(
+        intent: Any, broker_trade: Any, min_units: int
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + execution_wait
+        while True:
+            ledger.s.refresh(trade)
+            reconcile_broker_activity(
+                ledger, [broker_trade], ib.fills(), account=account, mode=mode
+            )
+            ledger.s.refresh(intent)
+            ledger.s.refresh(trade)
+            if intent.terminal and intent.applied >= min_units:
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(EXECUTION_POLL_SECONDS)
+
+    for idx, credit in enumerate(credits):
+        if idx > 0 and not is_market_open():
+            raise RollBlocked("Market closed during the roll walk")
+
+        ref = f"TastyAgent_ROLL_{trade.id}_{uuid4().hex}"
+        prepared = _priced_order(placer, trade, contract, change, credit, ref)
+        intent = prepare_order(
+            ledger,
+            trade,
+            "roll",
+            account=account,
+            replacement=candidate,
+            reason=reason,
+            order_ref=ref,
+        )
+        try:
+            intent.spec = {**intent.spec, "bag_action": prepared.order.action}
+            prepared.order.account = account
+            bind_order(
+                ledger,
+                intent,
+                order_id=prepared.order.orderId,
+                status="Submitting",
+            )
+            tp_ref = outstanding_tp_ref(ledger, trade.id, account)
+        except Exception:
+            ledger.s.rollback()
+            bind_order(ledger, intent, status="Aborted")
+            raise
+
+        def confirm_tp_cancel(cancelled: BrokerTrade) -> None:
+            nonlocal last_cancelled_tp_id
+            last_cancelled_tp_id = str(cancelled.order.orderId)
+            reconcile_broker_activity(
+                ledger, [cancelled], ib.fills(), account=account, mode=mode
+            )
+            if str(trade.tp_order_id) == str(cancelled.order.orderId):
+                trade.tp_order_id = None
+                ledger.s.commit()
+
+        try:
+            bt = await submit_prepared_order(
+                placer,
+                trade,
+                prepared,
+                tp_cancelled_id=last_cancelled_tp_id,
+                tp_order_ref=tp_ref,
+                on_tp_cancelled=confirm_tp_cancel,
+            )
+        except RollBlocked as err:
+            bind_order(ledger, intent, status="Aborted")
+            ledger.record_event(trade, "blocked", str(err))
+            raise
+        except BaseException:
+            bind_order(ledger, intent, status="Unknown")
+            raise
+
+        bind_order(
+            ledger,
+            intent,
+            order_id=bt.order.orderId,
+            perm_id=bt.order.permId,
+            status=bt.orderStatus.status,
+        )
+        reconcile_broker_activity(
+            ledger, [bt], ib.fills(), account=account, mode=mode
+        )
+        ledger.s.refresh(intent)
+        ledger.s.refresh(trade)
+        if intent.terminal:
+            if intent.applied > 0:
+                return ref
+            raise RollBlocked(
+                f"Roll ended with no confirmed fills ({bt.orderStatus.status})"
+            )
+
+        init_status = getattr(bt.orderStatus, "status", "")
+        init_filled = float(getattr(bt.orderStatus, "filled", 0) or 0)
+        if init_status == "Filled" or init_filled >= intent.requested:
+            if not await _await_verified_roll(intent, bt, intent.requested):
+                raise RollBlocked("Roll awaiting verified broker executions")
+            return ref
+        if init_status in CANCELLED:
+            if init_filled > 0:
+                await _await_verified_roll(intent, bt, max(1, int(init_filled)))
+            if intent.terminal and intent.applied > 0:
+                return ref
+            raise RollBlocked("Roll cancellation awaiting verified broker quantity")
+
+        try:
+            loop = asyncio.get_running_loop()
+            if walk_interval <= 0:
+                await asyncio.sleep(0)
+            else:
+                step_deadline = loop.time() + walk_interval
+                while loop.time() < step_deadline:
+                    cur_st = getattr(bt.orderStatus, "status", "")
+                    cur_fl = float(getattr(bt.orderStatus, "filled", 0) or 0)
+                    if (
+                        cur_st == "Filled"
+                        or cur_st in CANCELLED
+                        or cur_fl >= intent.requested
+                    ):
+                        break
+                    await asyncio.sleep(
+                        min(0.2, max(0.01, step_deadline - loop.time()))
+                    )
+
+            status = getattr(bt.orderStatus, "status", "")
+            filled_qty = float(getattr(bt.orderStatus, "filled", 0) or 0)
+            if status == "Filled" or filled_qty >= intent.requested:
+                if not await _await_verified_roll(intent, bt, intent.requested):
+                    raise RollBlocked("Roll awaiting verified broker executions")
+                return ref
+
+            if status in CANCELLED:
+                if filled_qty > 0:
+                    await _await_verified_roll(intent, bt, max(1, int(filled_qty)))
+                else:
+                    ledger.s.refresh(trade)
+                    reconcile_broker_activity(
+                        ledger, [bt], ib.fills(), account=account, mode=mode
+                    )
+                    ledger.s.refresh(intent)
+                    ledger.s.refresh(trade)
+                if intent.applied > 0:
+                    if not intent.terminal:
+                        raise RollBlocked(
+                            "Roll partial fill awaiting verified broker executions"
+                        )
+                    return ref
+                if not intent.terminal:
+                    raise RollBlocked(
+                        "Roll cancellation awaiting verified broker quantity"
+                    )
+                raise RollBlocked(f"Roll ended with no confirmed fills ({status})")
+
+            ib.cancelOrder(bt.order)
+            cancel_deadline = loop.time() + confirm_limit
+            while True:
+                status = getattr(bt.orderStatus, "status", "")
+                if status in CANCELLED or status == "Filled":
+                    break
+                if loop.time() >= cancel_deadline:
+                    raise RollBlocked(
+                        "Roll cancellation unconfirmed; awaiting broker reconciliation"
+                    )
+                await asyncio.sleep(
+                    min(0.1, max(0.01, cancel_deadline - loop.time()))
+                )
+
+            filled_qty = float(getattr(bt.orderStatus, "filled", 0) or 0)
+            if status == "Filled" or filled_qty > intent.applied:
+                await _await_verified_roll(intent, bt, max(1, int(filled_qty)))
+            else:
+                ledger.s.refresh(trade)
+                reconcile_broker_activity(
+                    ledger, [bt], ib.fills(), account=account, mode=mode
+                )
+                ledger.s.refresh(intent)
+                ledger.s.refresh(trade)
+
+            if intent.applied > 0:
+                if not intent.terminal:
+                    raise RollBlocked(
+                        "Roll fill racing cancel awaiting verified broker executions"
+                    )
+                return ref
+            if not intent.terminal:
+                raise RollBlocked(
+                    "Roll cancellation awaiting verified broker quantity"
+                )
+        except asyncio.CancelledError:
+            cur_st = getattr(getattr(bt, "orderStatus", None), "status", "")
+            if cur_st not in CANCELLED and cur_st != "Filled":
+                try:
+                    ib.cancelOrder(bt.order)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+
+    raise RollBlocked(f"No roll fill at minimum credit ${credits[-1]:.2f}")
+

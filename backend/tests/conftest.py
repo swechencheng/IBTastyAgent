@@ -98,5 +98,7 @@ def make_position(
 
 @pytest.fixture(autouse=True)
 def _market_open_for_entry_walks(monkeypatch):
-    """Entry walks stop at the close; keep tests independent of the wall clock."""
+    """Entry and roll walks stop at the close; keep tests independent of the wall clock."""
     monkeypatch.setattr("tastyagent.ibkr.placer.is_market_open", lambda: True)
+    monkeypatch.setattr("tastyagent.execution.roll_orders.is_market_open", lambda: True)
+
