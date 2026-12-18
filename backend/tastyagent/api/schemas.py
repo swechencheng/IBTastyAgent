@@ -117,6 +117,11 @@ class StatusOut(BaseModel):
 class BenchmarkPoint(BaseModel):
     date: date
     value: float
+    ts: datetime | None = None
+
+    @field_serializer("ts", when_used="json")
+    def serialize_ts(self, v: datetime | None) -> str | None:
+        return _iso_utc(v)
 
 
 class BenchmarkOut(BaseModel):

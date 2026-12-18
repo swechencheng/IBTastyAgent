@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, fields, replace
-from datetime import date
+from datetime import date, datetime
 import logging
 import os
 from pathlib import Path
@@ -510,7 +510,9 @@ def create_app(
         # because dynamic cost basis on a fluctuating multi-strategy IBKR account cannot be reliably tracked.
         if not use_custom_cap:
             strat_pts = [
-                BenchmarkPoint(date=snap.ts.date(), value=round(snap.net_liq, 2))
+                BenchmarkPoint(
+                    date=snap.ts.date(), value=round(snap.net_liq, 2), ts=snap.ts
+                )
                 for snap in snaps
             ]
             strat_ret = (
@@ -545,11 +547,13 @@ def create_app(
 
         equity_curve: list[tuple[date, float]] = []
         sp_curve: list[tuple[date, float]] = []
+        sp_timestamps: list[datetime] = []
         for snap, sp_val in zip(snaps, sp_values):
             val = sp_val if sp_val is not None else first_known
             equity_curve.append((snap.ts.date(), snap.net_liq))
             if val is not None:
                 sp_curve.append((snap.ts.date(), val))
+                sp_timestamps.append(snap.ts)
 
         # Fallback if no S&P data existed at all
         if equity_curve and not sp_curve:
@@ -559,14 +563,19 @@ def create_app(
                 sp_curve = []
 
         cmp = bench.compare(equity_curve, sp_curve)
+        has_sp_ts = len(sp_timestamps) == len(cmp.sp500_curve)
         return BenchmarkOut(
             strategy_return_pct=cmp.strategy_return_pct,
             sp500_return_pct=cmp.sp500_return_pct,
             outperformance_pct=cmp.outperformance_pct,
             strategy_curve=[
-                BenchmarkPoint(date=d, value=v) for d, v in cmp.strategy_curve
+                BenchmarkPoint(date=d, value=v, ts=snap.ts)
+                for (d, v), snap in zip(cmp.strategy_curve, snaps)
             ],
-            sp500_curve=[BenchmarkPoint(date=d, value=v) for d, v in cmp.sp500_curve],
+            sp500_curve=[
+                BenchmarkPoint(date=d, value=v, ts=sp_timestamps[i] if has_sp_ts else None)
+                for i, (d, v) in enumerate(cmp.sp500_curve)
+            ],
             use_custom_working_capital=True,
         )
 

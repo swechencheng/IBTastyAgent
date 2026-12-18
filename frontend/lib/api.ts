@@ -109,6 +109,7 @@ export interface EventFeedItem {
 export interface BenchmarkPoint {
   date: string;
   value: number;
+  ts?: string | null;
 }
 
 export interface Benchmark {

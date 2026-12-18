@@ -156,6 +156,8 @@ def test_benchmark_with_snapshots():
     assert round(j["sp500_return_pct"], 4) == 0.02  # 500 -> 510
     assert len(j["strategy_curve"]) == 2 and len(j["sp500_curve"]) == 2
     assert j["sp500_curve"][0]["value"] == 1_000_000.0  # S&P rebased to start capital
+    assert j["strategy_curve"][0]["ts"] == "2026-01-01T00:00:00+00:00"
+    assert j["sp500_curve"][0]["ts"] == "2026-01-01T00:00:00+00:00"
     assert j["use_custom_working_capital"] is True
 
 
@@ -177,6 +179,7 @@ def test_benchmark_when_custom_working_capital_disabled():
     assert j["outperformance_pct"] is None
     assert len(j["strategy_curve"]) == 1
     assert j["strategy_curve"][0]["value"] == 10_000.0
+    assert j["strategy_curve"][0]["ts"] == "2026-01-01T00:00:00+00:00"
 
 
 def test_benchmark_recalculates_both_curves_on_working_capital_change():
