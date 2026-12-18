@@ -1,7 +1,20 @@
 from dataclasses import replace
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
-from tastyagent.config import RiskLimits
+import pytest
+
+from tastyagent.api.runtime import Runtime
+from tastyagent.config import RiskLimits, TradingMode, resolve_symbol_theme
+from tastyagent.db.session import in_memory_session
+from tastyagent.ibkr.marketdata import get_underlying_daily_return
+from tastyagent.models import Action, OptionType, Strategy
+from tastyagent.portfolio.ledger import Ledger
+from tastyagent.risk.entry import check_order_entry
 from tastyagent.risk.limits import PortfolioState, check_new_entry
+
+from .conftest import make_candidate, make_leg
 
 LIMITS = RiskLimits()
 
@@ -111,3 +124,181 @@ def test_undefined_bp_limit_blocks():
     )
     assert not res.ok
     assert any("projected undefined-risk BP" in v for v in res.violations)
+
+
+def test_directional_overlap_blocks_same_short_side_but_allows_opposite():
+    state = healthy_state(
+        positions_for_symbol=1,
+        short_put_symbols=frozenset({"INTC"}),
+    )
+    # Adding another short-put trade (PCS / Naked Put / IC) on INTC is blocked
+    blocked_put = check_new_entry(
+        "INTC", 1000.0, state, LIMITS, has_short_put=True, has_short_call=False
+    )
+    assert not blocked_put.ok
+    assert any("directional overlap" in v and "short-put" in v for v in blocked_put.violations)
+
+    # Adding an opposite-side Call Credit Spread on INTC is still allowed
+    allowed_call = check_new_entry(
+        "INTC",
+        365.0,
+        state,
+        LIMITS,
+        is_defined_risk=True,
+        has_short_put=False,
+        has_short_call=True,
+    )
+    assert allowed_call.ok
+
+    # An existing Iron Condor (both short put & short call) blocks any new trade on INTC
+    ic_state = healthy_state(
+        positions_for_symbol=1,
+        short_put_symbols=frozenset({"INTC"}),
+        short_call_symbols=frozenset({"INTC"}),
+    )
+    assert not check_new_entry("INTC", 365.0, ic_state, LIMITS, has_short_call=True).ok
+
+
+def test_falling_knife_guard_blocks_short_put_at_minus_five_pct_allows_ccs():
+    state = healthy_state(symbol_daily_returns={"INTC": -0.0722, "NVDA": -0.05, "AMD": -0.049})
+
+    # <= -5.0% blocks short-put entries (PCS, NP, IC, Strangle)
+    res_intc = check_new_entry("INTC", 1000.0, state, LIMITS, has_short_put=True)
+    assert not res_intc.ok
+    assert any("falling-knife guard" in v for v in res_intc.violations)
+
+    res_nvda_boundary = check_new_entry("NVDA", 500.0, state, LIMITS, has_short_put=True)
+    assert not res_nvda_boundary.ok
+
+    # Bearish Call Credit Spread (no short put) on -7.22% drop remains allowed
+    res_ccs = check_new_entry(
+        "INTC", 365.0, state, LIMITS, is_defined_risk=True, has_short_put=False, has_short_call=True
+    )
+    assert res_ccs.ok
+
+    # -4.9% (> -5.0%) remains allowed
+    assert check_new_entry("AMD", 500.0, state, LIMITS, has_short_put=True).ok
+
+
+def test_correlated_theme_bullish_bp_cap_blocks_excess_semis_and_crypto():
+    assert resolve_symbol_theme("NVDA") == "semiconductors"
+    assert resolve_symbol_theme("IBIT") == "crypto"
+    assert resolve_symbol_theme("SPY") is None
+
+    # 18k short-put BP already in semiconductors on 100k net_liq (max 20% = 20k)
+    state = healthy_state(
+        bp_used=18_000.0,
+        theme_bullish_bp_used={"semiconductors": 18_000.0},
+    )
+    # Another 3k short-put in INTC (same semiconductors theme -> 21% > 20%) is blocked
+    res_semi = check_new_entry(
+        "INTC", 3000.0, state, LIMITS, is_defined_risk=False, has_short_put=True
+    )
+    assert not res_semi.ok
+    assert any("theme concentration: semiconductors" in v for v in res_semi.violations)
+
+    # Bearish Call Credit Spread in semiconductors (no short put) is NOT blocked by bullish theme cap
+    res_semi_ccs = check_new_entry(
+        "AMD", 1500.0, state, LIMITS, is_defined_risk=True, has_short_put=False, has_short_call=True
+    )
+    assert res_semi_ccs.ok
+
+    # Short-put in an unrelated theme (crypto) or ungrouped index (SPY) is allowed
+    assert check_new_entry("IBIT", 2000.0, state, LIMITS, has_short_put=True).ok
+    assert check_new_entry("SPY", 2000.0, state, LIMITS, has_short_put=True).ok
+
+    # Custom theme override moves a symbol into a custom bucket
+    custom_limits = replace(LIMITS, custom_theme_groups="ai_hw:NVDA,VERT")
+    assert resolve_symbol_theme("VERT", custom_limits.custom_theme_groups) == "ai_hw"
+    assert resolve_symbol_theme("NVDA", custom_limits.custom_theme_groups) == "ai_hw"
+
+
+def test_portfolio_long_delta_cap_blocks_bullish_addition_allows_bearish_hedge():
+    # 48k positive Dollar Delta on 100k net_liq (max 50% = 50k)
+    state = healthy_state(portfolio_dollar_delta=48_000.0)
+
+    # Adding +3,000 Dollar Delta -> 51.0% > 50% -> blocked
+    res_long = check_new_entry(
+        "SPY", 1000.0, state, LIMITS, has_short_put=True, incremental_dollar_delta=3000.0
+    )
+    assert not res_long.ok
+    assert any("portfolio long delta" in v for v in res_long.violations)
+
+    # Even when portfolio is already at 55k (> 50%), a delta-reducing CCS (-2,500) is ALLOWED
+    over_state = healthy_state(portfolio_dollar_delta=55_000.0)
+    res_hedge = check_new_entry(
+        "GOOGL",
+        1000.0,
+        over_state,
+        LIMITS,
+        is_defined_risk=True,
+        has_short_call=True,
+        incremental_dollar_delta=-2500.0,
+    )
+    assert res_hedge.ok
+
+
+def test_order_time_check_enforces_overlap_drop_theme_and_delta():
+    ledger = Ledger(in_memory_session())
+    rt = Runtime(mode=TradingMode.SANDBOX, starting_capital=15_000.0)
+
+    # Open an existing INTC Iron Condor (#101 analog)
+    ic = make_candidate(
+        symbol="INTC",
+        strategy=Strategy.IRON_CONDOR,
+        legs=(
+            make_leg(OptionType.PUT, 52.5, Action.SELL_TO_OPEN, -0.29),
+            make_leg(OptionType.PUT, 47.0, Action.BUY_TO_OPEN, -0.18),
+            make_leg(OptionType.CALL, 67.5, Action.SELL_TO_OPEN, 0.33),
+            make_leg(OptionType.CALL, 70.0, Action.BUY_TO_OPEN, 0.28),
+        ),
+        net_credit=196.0,
+        max_profit=196.0,
+        max_loss=354.0,
+        buying_power_reduction=354.0,
+        underlying_price=58.5,
+    )
+    t_ic = ledger.record_planned(ic, 1, "existing ic", TradingMode.SANDBOX)
+    t_ic.execution_verified = True
+    ledger.mark_open(t_ic)
+
+    # Pending INTC $50 Naked Put (#493 analog) on a -7.22% day
+    np_cand = make_candidate(
+        symbol="INTC",
+        strategy=Strategy.NAKED_PUT,
+        legs=(make_leg(OptionType.PUT, 50.0, Action.SELL_TO_OPEN, -0.19),),
+        net_credit=174.0,
+        max_profit=174.0,
+        buying_power_reduction=1000.0,
+        underlying_price=58.5,
+    )
+    t_np = ledger.record_planned(np_cand, 1, "new np", TradingMode.SANDBOX)
+
+    with pytest.raises(ValueError, match="directional overlap.*falling-knife guard"):
+        check_order_entry(
+            ledger,
+            t_np,
+            rt,
+            15_000.0,
+            spot_prices={"INTC": 58.51},
+            symbol_daily_returns={"INTC": -0.0722},
+        )
+
+
+async def test_get_underlying_daily_return_uses_last_bar_strictly_before_today():
+    ib = MagicMock()
+    ib.qualifyContractsAsync = AsyncMock(return_value=[])
+    ib.reqHistoricalDataAsync = AsyncMock(
+        return_value=[
+            SimpleNamespace(date=date(2026, 12, 3), close=63.06),
+            SimpleNamespace(date=date(2026, 12, 4), close=59.90),  # today's in-progress RTH bar
+        ]
+    )
+    ret = await get_underlying_daily_return(
+        ib,
+        "INTC",
+        current_price=58.51,
+        today_et=date(2026, 12, 4),
+    )
+    assert ret == pytest.approx((58.51 - 63.06) / 63.06)
+

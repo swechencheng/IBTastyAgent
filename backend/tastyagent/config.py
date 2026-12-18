@@ -114,6 +114,131 @@ class StrategyParams:
             )
 
 
+DEFAULT_CORRELATED_THEMES: dict[str, frozenset[str]] = {
+    "semiconductors": frozenset(
+        {
+            "NVDA",
+            "INTC",
+            "AMD",
+            "AVGO",
+            "TSM",
+            "MU",
+            "QCOM",
+            "ARM",
+            "MRVL",
+            "ASML",
+            "LRCX",
+            "AMAT",
+            "KLAC",
+            "TXN",
+            "ON",
+            "NXPI",
+            "SMCI",
+            "SMH",
+            "SOXX",
+            "SOXL",
+            "DRAM",
+        }
+    ),
+    "crypto": frozenset(
+        {
+            "IBIT",
+            "FBTC",
+            "BITO",
+            "ETHA",
+            "COIN",
+            "MSTR",
+            "MARA",
+            "RIOT",
+            "CLSK",
+            "IREN",
+            "CORZ",
+            "HUT",
+            "BITF",
+        }
+    ),
+    "ev_auto": frozenset({"TSLA", "RIVN", "LCID", "NIO", "LI", "XPEV", "F", "GM"}),
+    "cloud_ai_software": frozenset(
+        {
+            "MSFT",
+            "ORCL",
+            "CRM",
+            "NOW",
+            "SNOW",
+            "PLTR",
+            "PANW",
+            "CRWD",
+            "DDOG",
+            "NET",
+            "MDB",
+            "IGV",
+            "NBIS",
+            "CIBR",
+            "HACK",
+        }
+    ),
+    "mega_consumer_tech": frozenset(
+        {
+            "AAPL",
+            "GOOGL",
+            "GOOG",
+            "AMZN",
+            "META",
+            "NFLX",
+            "UBER",
+            "SHOP",
+            "ABNB",
+            "BABA",
+            "XLK",
+            "XLY",
+        }
+    ),
+    "energy": frozenset(
+        {"XLE", "XOM", "CVX", "OXY", "SLB", "HAL", "COP", "EOG", "USO"}
+    ),
+    "financials": frozenset(
+        {"XLF", "JPM", "BAC", "GS", "MS", "C", "WFC", "SCHW", "BLK", "SOFI"}
+    ),
+}
+
+
+def parse_theme_groups(custom_theme_groups: str = "") -> dict[str, frozenset[str]]:
+    """Return effective theme -> symbols mapping, overlaying optional custom spec.
+
+    Custom spec format: ``"semiconductors:NVDA,AMD;crypto:IBIT,COIN"``.
+    A symbol reassigned in ``custom_theme_groups`` is moved out of its prior default group.
+    """
+    groups: dict[str, set[str]] = {
+        theme: set(syms) for theme, syms in DEFAULT_CORRELATED_THEMES.items()
+    }
+    raw = (custom_theme_groups or "").strip()
+    if raw:
+        for chunk in raw.split(";"):
+            part = chunk.strip()
+            if not part or ":" not in part:
+                continue
+            theme_raw, syms_raw = part.split(":", 1)
+            theme = theme_raw.strip().lower()
+            syms = {s.strip().upper() for s in syms_raw.split(",") if s.strip()}
+            if not theme or not syms:
+                continue
+            for existing_syms in groups.values():
+                existing_syms.difference_update(syms)
+            groups.setdefault(theme, set()).update(syms)
+    return {t: frozenset(s) for t, s in groups.items() if s}
+
+
+def resolve_symbol_theme(symbol: str, custom_theme_groups: str = "") -> str | None:
+    """Resolve the correlated theme bucket for ``symbol``, or ``None`` if ungrouped."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return None
+    for theme, members in parse_theme_groups(custom_theme_groups).items():
+        if sym in members:
+            return theme
+    return None
+
+
 @dataclass(frozen=True)
 class RiskLimits:
     """Portfolio-level safety rails enforced after strategy selection."""
@@ -126,9 +251,25 @@ class RiskLimits:
     max_spread_bp_pct: float = 0.20  # max 20% of net liq in defined-risk credit spreads / iron condors
     max_undefined_bp_pct: float = 0.40  # max 40% of net liq in undefined-risk strangles / naked puts
     anti_averaging_down: bool = True  # prohibit new positions in symbols that currently hold an open losing position
+    no_same_side_overlap: bool = True  # at most 1 short-put and 1 short-call exposure per underlying
+    max_underlying_daily_drop_pct: float = 0.05  # block short-put entries when underlying daily drop <= -5% (0 disables)
+    max_theme_bullish_bp_pct: float = 0.20  # max 20% of net liq in short-put BP within any single correlated theme
+    max_portfolio_long_delta_pct: float = 0.50  # max 50% of net liq in net positive portfolio Dollar Delta
+    custom_theme_groups: str = ""  # optional "theme:SYM1,SYM2;..." override
     max_positions: int = 15
     max_positions_per_symbol: int = 2
     max_daily_loss_pct: float = 0.03  # halt new entries after this daily drawdown
     consecutive_loss_halt: int = 5  # halt after N losing trades in a row
     kill_switch: bool = False  # hard stop on all new orders
     min_cushion_pct: float = 0.30  # live trading cushion guard: halt new entries if cushion < 30%
+
+    def __post_init__(self):
+        for name in (
+            "max_underlying_daily_drop_pct",
+            "max_theme_bullish_bp_pct",
+            "max_portfolio_long_delta_pct",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not isfinite(val) or val < 0:
+                raise ValueError(f"{name} ({val}) must be a finite, non-negative number")
+

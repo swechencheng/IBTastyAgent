@@ -8,6 +8,7 @@ audit take-profit orders -> persist equity snapshot.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
 import logging
 from typing import Optional
@@ -32,6 +33,7 @@ from .execution.exit_manager import (
 from .ibkr.client import IBKRClient
 from .ibkr.marketdata import (
     get_option_chain_parameters,
+    get_underlying_daily_return,
     get_underlying_price,
     get_vix_level,
     select_by_delta,
@@ -53,7 +55,7 @@ from .strategy.candidates import (
     generate_candidates,
     pick_expiration,
 )
-from .risk.entry import account_exposure, check_order_entry
+from .risk.entry import account_exposure, check_order_entry, detailed_account_exposure
 from .risk.session import account_modes, session_losses, unverified_symbols, unverified_trades
 from .strategy.exits import RollKind
 from .strategy.guardrails import (
@@ -938,11 +940,22 @@ async def run_one_cycle(
             limits.min_cushion_pct * 100,
         )
 
+    spot_prices: dict[str, float] = {}
+    symbol_daily_returns: dict[str, float] = {}
+
     if isinstance(placer, IBKRPlacer):
         from .execution.staged_roll import resume_staged_rolls
 
         def guarded_entry(trade):
-            check_order_entry(ledger, trade, runtime, net_liq, cushion)
+            check_order_entry(
+                ledger,
+                trade,
+                runtime,
+                net_liq,
+                cushion,
+                spot_prices=spot_prices,
+                symbol_daily_returns=symbol_daily_returns,
+            )
 
         placer.entry_guard = guarded_entry
 
@@ -955,8 +968,8 @@ async def run_one_cycle(
         await resume_staged_rolls(
             ledger, make_reopen, account=account, mode=runtime.mode, params=params,
         )
-    counts, losing_symbols, spread_bp_used, undefined_bp_used = account_exposure(
-        ledger, runtime.mode, params,
+    exposure = detailed_account_exposure(
+        ledger, runtime.mode, params, limits, spot_prices=spot_prices,
     )
     losses = session_losses(session, runtime.mode, net_liq, limits)
     quarantined = unverified_symbols(session, runtime.mode)
@@ -964,15 +977,19 @@ async def run_one_cycle(
 
     portfolio = PortfolioInput(
         net_liq=net_liq,
-        bp_used=spread_bp_used + undefined_bp_used,
-        positions_by_symbol=dict(counts),
+        bp_used=exposure.spread_bp_used + exposure.undefined_bp_used,
+        positions_by_symbol=dict(exposure.counts),
         realized_pnl_today=losses.realized,
         consecutive_losses=losses.streak,
         cushion=cushion,
         is_live=is_live_mode,
-        losing_symbols=losing_symbols,
-        spread_bp_used=spread_bp_used,
-        undefined_bp_used=undefined_bp_used,
+        losing_symbols=exposure.losing_symbols,
+        spread_bp_used=exposure.spread_bp_used,
+        undefined_bp_used=exposure.undefined_bp_used,
+        short_put_symbols=exposure.short_put_symbols,
+        short_call_symbols=exposure.short_call_symbols,
+        theme_bullish_bp_used=exposure.theme_bullish_bp_used,
+        portfolio_dollar_delta=exposure.portfolio_dollar_delta,
     )
 
     if losses.halt_reason:
@@ -1035,6 +1052,46 @@ async def run_one_cycle(
                 len(candidates),
                 len(top_symbols),
             )
+            for cand in candidates:
+                if cand.underlying_price > 0:
+                    spot_prices[cand.symbol] = float(cand.underlying_price)
+
+            missing_open_syms = [
+                sym for sym in exposure.counts if sym not in spot_prices
+            ]
+            for sym in missing_open_syms:
+                try:
+                    px = float(await get_underlying_price(metrics_session, sym))
+                    if px > 0:
+                        spot_prices[sym] = px
+                except Exception as e:
+                    logger.debug("Spot lookup for open symbol %s failed: %s", sym, e)
+
+            cand_symbols = sorted({c.symbol for c in candidates})
+            if cand_symbols and limits.max_underlying_daily_drop_pct > 0:
+                sem = asyncio.Semaphore(5)
+
+                async def _fetch_ret(sym: str) -> tuple[str, float | None]:
+                    async with sem:
+                        ret = await get_underlying_daily_return(
+                            metrics_session,
+                            sym,
+                            current_price=spot_prices.get(sym),
+                        )
+                        return sym, ret
+
+                for sym, ret in await asyncio.gather(
+                    *(_fetch_ret(s) for s in cand_symbols)
+                ):
+                    if ret is not None:
+                        symbol_daily_returns[sym] = ret
+
+            if spot_prices or symbol_daily_returns:
+                exposure = detailed_account_exposure(
+                    ledger, runtime.mode, params, limits, spot_prices=spot_prices
+                )
+                portfolio.portfolio_dollar_delta = exposure.portfolio_dollar_delta
+                portfolio.symbol_daily_returns = dict(symbol_daily_returns)
 
     # 5. Decision cycle (LLM / Guardrails)
     result = await run_cycle(candidates, portfolio, regime, params, limits)

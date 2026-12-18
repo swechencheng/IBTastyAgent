@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 import logging
 import math
@@ -101,6 +102,74 @@ async def get_underlying_price(ib: IB, symbol: str, timeout: float = 6.0) -> Dec
         logger.debug("Historical price fallback failed for %s: %s", symbol, e)
 
     raise RuntimeError(f"Could not determine underlying market price for {symbol}")
+
+
+def _parse_bar_date(raw: object) -> Optional[date]:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw or "").strip().split()[0].replace("-", "")
+    if len(text) >= 8 and text[:8].isdigit():
+        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    return None
+
+
+async def get_underlying_daily_return(
+    ib: IB,
+    symbol: str,
+    *,
+    current_price: Optional[float] = None,
+    today_et: Optional[date] = None,
+    timeout: float = 6.0,
+) -> Optional[float]:
+    """Return intraday/daily fractional return ``(spot - prev_close) / prev_close``.
+
+    Uses RTH daily historical bars so ``prev_close`` is strictly the most recent
+    completed session prior to ``today_et``. Best-effort: returns ``None`` on error.
+    """
+    from ..market_calendar import ET
+
+    ref_day = today_et or datetime.now(ET).date()
+    try:
+        spot = (
+            float(current_price)
+            if current_price is not None and current_price > 0
+            else float(await get_underlying_price(ib, symbol, timeout=timeout))
+        )
+        if not math.isfinite(spot) or spot <= 0:
+            return None
+        contract = Stock(symbol, "SMART", "USD")
+        await asyncio.wait_for(ib.qualifyContractsAsync(contract), timeout=timeout / 2)
+        bars = await asyncio.wait_for(
+            ib.reqHistoricalDataAsync(
+                contract,
+                endDateTime="",
+                durationStr="5 D",
+                barSizeSetting="1 day",
+                whatToShow="TRADES",
+                useRTH=True,
+            ),
+            timeout=timeout,
+        )
+        if not bars:
+            return None
+        prior_closes = [
+            float(b.close)
+            for b in bars
+            if (d := _parse_bar_date(getattr(b, "date", None))) is not None
+            and d < ref_day
+            and getattr(b, "close", None) is not None
+            and math.isfinite(float(b.close))
+            and float(b.close) > 0
+        ]
+        if not prior_closes:
+            return None
+        prev_close = prior_closes[-1]
+        return (spot - prev_close) / prev_close
+    except Exception as e:
+        logger.debug("Daily return lookup failed for %s: %s", symbol, e)
+        return None
 
 
 async def get_option_chain_parameters(

@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
+import math
+from typing import Any
 
 
 def probability_of_profit(short_deltas: list[float]) -> float:
@@ -38,6 +40,26 @@ class Strategy(str, Enum):
             Strategy.IRON_CONDOR,
             Strategy.PUT_CREDIT_SPREAD,
             Strategy.CALL_CREDIT_SPREAD,
+        )
+
+    @property
+    def has_short_put(self) -> bool:
+        return self in (
+            Strategy.PUT_CREDIT_SPREAD,
+            Strategy.NAKED_PUT,
+            Strategy.IRON_CONDOR,
+            Strategy.SHORT_STRANGLE,
+            Strategy.SHORT_STRADDLE,
+        )
+
+    @property
+    def has_short_call(self) -> bool:
+        return self in (
+            Strategy.CALL_CREDIT_SPREAD,
+            Strategy.NAKED_CALL,
+            Strategy.IRON_CONDOR,
+            Strategy.SHORT_STRANGLE,
+            Strategy.SHORT_STRADDLE,
         )
 
 
@@ -174,6 +196,102 @@ def calculate_strike_width(strategy: Strategy | str, legs: tuple[Leg, ...] | lis
         w = max(put_w, call_w)
         return round(w, 4) if w > 0 else None
     return None
+
+
+def short_sides_from_legs_or_strategy(
+    strategy: Strategy | str, legs: tuple[Leg, ...] | list[Any] = ()
+) -> tuple[bool, bool]:
+    """Return ``(has_short_put, has_short_call)`` from explicit legs or strategy enum."""
+    short_put = False
+    short_call = False
+    for leg in legs or ():
+        is_short = getattr(leg, "is_short", False) or (
+            "sell" in str(getattr(leg, "action", "")).lower()
+        )
+        if not is_short:
+            continue
+        raw_type = getattr(leg, "option_type", "")
+        type_str = (raw_type.value if hasattr(raw_type, "value") else str(raw_type)).lower()
+        if type_str.endswith("put") or type_str == "p":
+            short_put = True
+        elif type_str.endswith("call") or type_str == "c":
+            short_call = True
+    if short_put or short_call:
+        return short_put, short_call
+    strat = strategy if isinstance(strategy, Strategy) else Strategy(str(strategy).lower())
+    return strat.has_short_put, strat.has_short_call
+
+
+def _leg_signed_share_delta(leg: Any) -> float:
+    raw_delta = getattr(leg, "delta", 0.0)
+    if raw_delta is None or not math.isfinite(float(raw_delta)):
+        return 0.0
+    raw_type = getattr(leg, "option_type", "")
+    type_str = (raw_type.value if hasattr(raw_type, "value") else str(raw_type)).lower()
+    is_put = type_str.endswith("put") or type_str == "p"
+    opt_delta = -abs(float(raw_delta)) if is_put else abs(float(raw_delta))
+    is_short = getattr(leg, "is_short", False) or (
+        "sell" in str(getattr(leg, "action", "")).lower()
+    )
+    qty = int(getattr(leg, "quantity", 1) or 1)
+    return (-1.0 if is_short else 1.0) * opt_delta * 100.0 * qty
+
+
+def candidate_dollar_delta(cand: CandidateTrade, contracts: int = 1) -> float:
+    """Signed position Dollar Delta ($) for ``contracts`` units of ``cand``."""
+    if contracts <= 0 or cand.underlying_price <= 0:
+        return 0.0
+    shares = sum(_leg_signed_share_delta(leg) for leg in cand.legs) * contracts
+    return round(shares * float(cand.underlying_price), 2)
+
+
+def estimate_trade_spot_from_legs(legs: list[Any] | tuple[Any, ...]) -> float:
+    """Fallback underlying price estimate from short-leg strikes when no live quote is passed."""
+    short_puts: list[float] = []
+    short_calls: list[float] = []
+    all_strikes: list[float] = []
+    for leg in legs or ():
+        strike = float(getattr(leg, "strike", 0.0) or 0.0)
+        if strike <= 0:
+            continue
+        all_strikes.append(strike)
+        is_short = getattr(leg, "is_short", False) or (
+            "sell" in str(getattr(leg, "action", "")).lower()
+        )
+        if not is_short:
+            continue
+        raw_type = getattr(leg, "option_type", "")
+        type_str = (raw_type.value if hasattr(raw_type, "value") else str(raw_type)).lower()
+        if type_str.endswith("put") or type_str == "p":
+            short_puts.append(strike)
+        elif type_str.endswith("call") or type_str == "c":
+            short_calls.append(strike)
+    if short_puts and short_calls:
+        return (max(short_puts) + min(short_calls)) / 2.0
+    if short_puts:
+        return max(short_puts)
+    if short_calls:
+        return min(short_calls)
+    return sum(all_strikes) / len(all_strikes) if all_strikes else 0.0
+
+
+def trade_dollar_delta(trade: Any, spot_price: float | None = None) -> float:
+    """Signed position Dollar Delta ($) for a persisted ledger ``Trade``.
+
+    ``TradeLeg.quantity`` on persisted trades already reflects ``trade.contracts``.
+    """
+    legs = list(getattr(trade, "legs", None) or ())
+    if not legs:
+        return 0.0
+    spot = (
+        float(spot_price)
+        if spot_price is not None and math.isfinite(float(spot_price)) and float(spot_price) > 0
+        else estimate_trade_spot_from_legs(legs)
+    )
+    if spot <= 0:
+        return 0.0
+    shares = sum(_leg_signed_share_delta(leg) for leg in legs)
+    return round(shares * spot, 2)
 
 
 @dataclass(frozen=True)

@@ -19,8 +19,12 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from ..config import RiskLimits, StrategyParams
-from ..models import CandidateTrade
+from ..config import RiskLimits, StrategyParams, resolve_symbol_theme
+from ..models import (
+    CandidateTrade,
+    candidate_dollar_delta,
+    short_sides_from_legs_or_strategy,
+)
 from ..risk.limits import PortfolioState, check_new_entry
 from ..strategy.guardrails import (
     iron_condor_vix_rejection,
@@ -45,6 +49,11 @@ class PortfolioInput:
     losing_symbols: set[str] = field(default_factory=set)
     spread_bp_used: float = 0.0
     undefined_bp_used: float = 0.0
+    short_put_symbols: set[str] = field(default_factory=set)
+    short_call_symbols: set[str] = field(default_factory=set)
+    symbol_daily_returns: dict[str, float] = field(default_factory=dict)
+    theme_bullish_bp_used: dict[str, float] = field(default_factory=dict)
+    portfolio_dollar_delta: float = 0.0
 
     @property
     def open_positions(self) -> int:
@@ -87,6 +96,15 @@ def portfolio_summary(
     }
     if p.losing_symbols:
         summary["losing_symbols_cooldown"] = sorted(p.losing_symbols)
+    if p.short_put_symbols:
+        summary["short_put_symbols"] = sorted(p.short_put_symbols)
+    if p.short_call_symbols:
+        summary["short_call_symbols"] = sorted(p.short_call_symbols)
+    summary["portfolio_dollar_delta"] = round(p.portfolio_dollar_delta, 2)
+    if p.theme_bullish_bp_used:
+        summary["theme_short_put_bp_used"] = {
+            k: round(v, 2) for k, v in sorted(p.theme_bullish_bp_used.items())
+        }
     if limits is not None:
         summary["max_trade_bp"] = round(limits.max_trade_bp_pct * p.net_liq, 2)
         summary["total_bp_remaining"] = round(
@@ -101,6 +119,27 @@ def portfolio_summary(
         summary["open_position_slots_remaining"] = max(
             0, limits.max_positions - p.open_positions
         )
+        if limits.max_theme_bullish_bp_pct > 0:
+            summary["max_theme_short_put_bp"] = round(
+                limits.max_theme_bullish_bp_pct * p.net_liq, 2
+            )
+        if limits.max_portfolio_long_delta_pct > 0:
+            summary["long_dollar_delta_remaining"] = round(
+                max(
+                    0.0,
+                    limits.max_portfolio_long_delta_pct * p.net_liq
+                    - p.portfolio_dollar_delta,
+                ),
+                2,
+            )
+        if limits.max_underlying_daily_drop_pct > 0 and p.symbol_daily_returns:
+            falling = sorted(
+                sym
+                for sym, ret in p.symbol_daily_returns.items()
+                if ret <= -limits.max_underlying_daily_drop_pct
+            )
+            if falling:
+                summary["falling_knife_short_put_blocked"] = falling
     if p.cushion is not None:
         summary["account_cushion_pct"] = round(p.cushion, 4)
     return summary
@@ -117,6 +156,10 @@ def _evaluate_candidate(
     running_undefined_bp: float,
     open_positions: int,
     symbol_positions: int,
+    running_short_put_symbols: set[str] | frozenset[str],
+    running_short_call_symbols: set[str] | frozenset[str],
+    running_theme_bullish_bp: dict[str, float],
+    running_dollar_delta: float,
     vix: float | None,
     requested_contracts: int | None = None,
 ) -> tuple[int, str | None, str | None]:
@@ -152,8 +195,8 @@ def _evaluate_candidate(
     if contracts < 1:
         return 0, "sizing", f"sizing: {sizing.reason}"
 
-    eval_contracts = 1 if requested_contracts is None else contracts
-    incremental_bp = eval_contracts * entry_bp_per_contract(cand, params)
+    has_sp, has_sc = short_sides_from_legs_or_strategy(cand.strategy, cand.legs)
+    unit_bp = entry_bp_per_contract(cand, params)
     state = PortfolioState(
         net_liq=portfolio.net_liq,
         bp_used=running_bp,
@@ -166,18 +209,47 @@ def _evaluate_candidate(
         losing_symbols=frozenset(portfolio.losing_symbols),
         spread_bp_used=running_spread_bp,
         undefined_bp_used=running_undefined_bp,
+        short_put_symbols=frozenset(running_short_put_symbols),
+        short_call_symbols=frozenset(running_short_call_symbols),
+        symbol_daily_returns=dict(portfolio.symbol_daily_returns),
+        theme_bullish_bp_used=dict(running_theme_bullish_bp),
+        portfolio_dollar_delta=running_dollar_delta,
     )
-    risk = check_new_entry(
-        cand.symbol,
-        incremental_bp,
-        state,
-        limits,
-        is_defined_risk=cand.strategy.is_defined_risk,
-    )
-    if not risk.ok:
-        return 0, "risk", "risk: " + "; ".join(risk.violations)
 
-    return contracts, None, None
+    if requested_contracts is None:
+        risk = check_new_entry(
+            cand.symbol,
+            unit_bp,
+            state,
+            limits,
+            is_defined_risk=cand.strategy.is_defined_risk,
+            has_short_put=has_sp,
+            has_short_call=has_sc,
+            incremental_dollar_delta=candidate_dollar_delta(cand, 1),
+        )
+        if not risk.ok:
+            return 0, "risk", "risk: " + "; ".join(risk.violations)
+        return contracts, None, None
+
+    eval_contracts = contracts
+    while eval_contracts >= 1:
+        risk = check_new_entry(
+            cand.symbol,
+            eval_contracts * unit_bp,
+            state,
+            limits,
+            is_defined_risk=cand.strategy.is_defined_risk,
+            has_short_put=has_sp,
+            has_short_call=has_sc,
+            incremental_dollar_delta=candidate_dollar_delta(cand, eval_contracts),
+        )
+        if risk.ok:
+            return eval_contracts, None, None
+        if eval_contracts == 1:
+            return 0, "risk", "risk: " + "; ".join(risk.violations)
+        eval_contracts -= 1
+
+    return 0, "risk", "risk: no feasible contract size"
 
 
 async def run_cycle(
@@ -253,6 +325,10 @@ async def run_cycle(
             running_undefined_bp=portfolio.undefined_bp_used,
             open_positions=portfolio.open_positions,
             symbol_positions=portfolio.positions_by_symbol.get(c.symbol, 0),
+            running_short_put_symbols=portfolio.short_put_symbols,
+            running_short_call_symbols=portfolio.short_call_symbols,
+            running_theme_bullish_bp=portfolio.theme_bullish_bp_used,
+            running_dollar_delta=portfolio.portfolio_dollar_delta,
             vix=vix,
         )
         if stage is None:
@@ -279,6 +355,12 @@ async def run_cycle(
     running_spread_bp = portfolio.spread_bp_used
     running_undefined_bp = portfolio.undefined_bp_used
     counts = defaultdict(int, dict(portfolio.positions_by_symbol))
+    running_short_put_symbols = set(portfolio.short_put_symbols)
+    running_short_call_symbols = set(portfolio.short_call_symbols)
+    running_theme_bullish_bp: dict[str, float] = defaultdict(
+        float, dict(portfolio.theme_bullish_bp_used)
+    )
+    running_dollar_delta = portfolio.portfolio_dollar_delta
 
     for sel in decision.selections:
         cand = id_map.get(sel.candidate_id)
@@ -295,6 +377,10 @@ async def run_cycle(
             running_undefined_bp=running_undefined_bp,
             open_positions=sum(counts.values()),
             symbol_positions=counts[cand.symbol],
+            running_short_put_symbols=running_short_put_symbols,
+            running_short_call_symbols=running_short_call_symbols,
+            running_theme_bullish_bp=running_theme_bullish_bp,
+            running_dollar_delta=running_dollar_delta,
             requested_contracts=sel.contracts,
             vix=vix,
         )
@@ -304,6 +390,8 @@ async def run_cycle(
             continue
 
         incremental_bp = contracts * entry_bp_per_contract(cand, params)
+        incremental_dd = candidate_dollar_delta(cand, contracts)
+        has_sp, has_sc = short_sides_from_legs_or_strategy(cand.strategy, cand.legs)
         planned.append(PlannedTrade(cand, contracts, sel.rationale, incremental_bp))
         running_bp += incremental_bp
         if cand.strategy.is_defined_risk:
@@ -311,6 +399,14 @@ async def run_cycle(
         else:
             running_undefined_bp += incremental_bp
         counts[cand.symbol] += 1
+        running_dollar_delta += incremental_dd
+        if has_sp:
+            running_short_put_symbols.add(cand.symbol)
+            theme = resolve_symbol_theme(cand.symbol, limits.custom_theme_groups)
+            if theme is not None:
+                running_theme_bullish_bp[theme] += incremental_bp
+        if has_sc:
+            running_short_call_symbols.add(cand.symbol)
 
     return CycleResult(
         planned=planned,

@@ -13,8 +13,9 @@ from tastyagent.config import RiskLimits, StrategyParams
 from tastyagent.decision.context import build_regime
 from tastyagent.decision.llm import LLMDecision, LLMTradeSelection, candidate_id
 from tastyagent.decision.orchestrator import PortfolioInput, run_cycle
+from tastyagent.models import Action, OptionType, Strategy
 
-from .conftest import make_candidate, make_iron_condor
+from .conftest import make_candidate, make_iron_condor, make_leg
 
 PARAMS = StrategyParams()
 # Pin per-trade cap so sizing assertions don't depend on the default.
@@ -92,20 +93,142 @@ async def test_oversized_contract_rejected_by_sizing():
     assert any("sizing" in reason for _, reason in res.rejected)
 
 
+def _pcs(symbol: str = "SPY", spot: float = 100.0, width: float = 5.0, credit: float = 150.0):
+    return make_candidate(
+        symbol=symbol,
+        strategy=Strategy.PUT_CREDIT_SPREAD,
+        legs=(
+            make_leg(OptionType.PUT, spot - 5.0, Action.SELL_TO_OPEN, -0.30),
+            make_leg(OptionType.PUT, spot - 5.0 - width, Action.BUY_TO_OPEN, -0.10),
+        ),
+        net_credit=credit,
+        max_profit=credit,
+        max_loss=width * 100.0 - credit,
+        buying_power_reduction=width * 100.0 - credit,
+        underlying_price=spot,
+    )
+
+
+def _ccs(symbol: str = "SPY", spot: float = 100.0, width: float = 5.0, credit: float = 150.0):
+    return make_candidate(
+        symbol=symbol,
+        strategy=Strategy.CALL_CREDIT_SPREAD,
+        legs=(
+            make_leg(OptionType.CALL, spot + 5.0, Action.SELL_TO_OPEN, 0.30),
+            make_leg(OptionType.CALL, spot + 5.0 + width, Action.BUY_TO_OPEN, 0.10),
+        ),
+        net_credit=credit,
+        max_profit=credit,
+        max_loss=width * 100.0 - credit,
+        buying_power_reduction=width * 100.0 - credit,
+        underlying_price=spot,
+    )
+
+
 async def test_per_symbol_concentration_rejects_third():
-    cands = [
-        make_candidate(symbol="SPY", buying_power_reduction=2000.0) for _ in range(3)
-    ]
+    # Opposite-side spreads (1 PCS + 1 CCS) on SPY fill the 2-per-symbol cap; a 3rd is rejected.
+    cands = [_pcs("SPY"), _ccs("SPY"), _pcs("SPY")]
     res = await run_cycle(
         cands,
+        portfolio(),
+        {},
+        PARAMS,
+        replace(LIMITS, no_same_side_overlap=False),
+        selector=selector_picking([(0, 1), (1, 1), (2, 1)]),
+    )
+    assert len(res.planned) == 2  # max_positions_per_symbol = 2
+    assert any("risk" in reason for _, reason in res.rejected)
+
+
+async def test_same_side_overlap_blocks_second_short_put_but_allows_opposite_ccs():
+    # Pick 0: INTC PCS (short put), Pick 1: INTC Naked Put (same short put -> rejected),
+    # Pick 2: INTC CCS (opposite short call -> allowed).
+    intc_pcs = _pcs("INTC", spot=58.0, width=5.0, credit=150.0)
+    intc_np = make_candidate(
+        symbol="INTC",
+        strategy=Strategy.NAKED_PUT,
+        legs=(make_leg(OptionType.PUT, 50.0, Action.SELL_TO_OPEN, -0.19),),
+        net_credit=174.0,
+        max_profit=174.0,
+        buying_power_reduction=1000.0,
+        underlying_price=58.0,
+    )
+    intc_ccs = _ccs("INTC", spot=58.0, width=5.0, credit=150.0)
+
+    res = await run_cycle(
+        [intc_pcs, intc_np, intc_ccs],
         portfolio(),
         {},
         PARAMS,
         LIMITS,
         selector=selector_picking([(0, 1), (1, 1), (2, 1)]),
     )
-    assert len(res.planned) == 2  # max_positions_per_symbol = 2
-    assert any("risk" in reason for _, reason in res.rejected)
+    assert [p.candidate.strategy for p in res.planned] == [
+        Strategy.PUT_CREDIT_SPREAD,
+        Strategy.CALL_CREDIT_SPREAD,
+    ]
+    assert any("directional overlap" in reason for cand, reason in res.rejected if cand == intc_np)
+
+
+async def test_orchestrator_accumulates_theme_bp_and_steps_down_excess_contracts():
+    # Net liq 15,000 -> semiconductors 20% short-put BP cap = $3,000, per-trade 25% = $3,750.
+    # NVDA already uses $1,800 short-put BP in semiconductors -> $1,200 theme headroom left.
+    # AMD PCS needs $500 BP/contract; LLM requests 4 ($2,000), orchestrator steps down to 2 ($1,000 <= $1,200),
+    # and then rejects INTC PCS ($500 -> would reach $3,300 > $3,000).
+    limits = RiskLimits(max_trade_bp_pct=0.25, max_spread_bp_pct=0.30, max_total_bp_pct=0.45)
+    amd_pcs = _pcs("AMD", spot=140.0, width=10.0, credit=500.0)  # $500 BP/contract
+    intc_pcs = _pcs("INTC", spot=55.0, width=10.0, credit=500.0)  # $500 BP/contract
+    p = portfolio(
+        net_liq=15_000.0,
+        bp_used=1_800.0,
+        spread_bp_used=1_800.0,
+        positions={"NVDA": 1},
+        short_put_symbols={"NVDA"},
+        theme_bullish_bp_used={"semiconductors": 1_800.0},
+    )
+    res = await run_cycle(
+        [amd_pcs, intc_pcs],
+        p,
+        {},
+        PARAMS,
+        limits,
+        selector=selector_picking([(0, 4), (1, 1)]),
+    )
+    assert len(res.planned) == 1
+    assert res.planned[0].candidate.symbol == "AMD"
+    assert res.planned[0].contracts == 2
+    assert any(
+        cand.symbol == "INTC" and "theme concentration: semiconductors" in reason
+        for cand, reason in res.rejected
+    )
+
+
+async def test_falling_knife_pre_filters_short_puts_before_llm_allows_ccs():
+    tsla_pcs = _pcs("TSLA", spot=370.0, width=5.0, credit=150.0)
+    tsla_ccs = _ccs("TSLA", spot=370.0, width=5.0, credit=150.0)
+    p = portfolio(symbol_daily_returns={"TSLA": -0.097})
+    seen = []
+
+    async def selector(candidates, port_summary, regime):
+        seen.extend(c.strategy for c in candidates)
+        assert port_summary["falling_knife_short_put_blocked"] == ["TSLA"]
+        id_map = {candidate_id(c, i): c for i, c in enumerate(candidates)}
+        return (
+            LLMDecision(
+                selections=[
+                    LLMTradeSelection(
+                        candidate_id=next(iter(id_map)), contracts=1, rationale="bearish ok"
+                    )
+                ],
+                commentary="only ccs visible",
+            ),
+            id_map,
+        )
+
+    res = await run_cycle([tsla_pcs, tsla_ccs], p, {}, PARAMS, LIMITS, selector=selector)
+    assert seen == [Strategy.CALL_CREDIT_SPREAD]
+    assert [pl.candidate for pl in res.planned] == [tsla_ccs]
+    assert any(cand == tsla_pcs and "falling-knife guard" in r for cand, r in res.rejected)
 
 
 async def test_running_bp_accumulates_across_picks():

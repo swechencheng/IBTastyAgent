@@ -77,6 +77,11 @@ class _RiskEnv(BaseSettings):
     max_spread_bp_pct: float | None = None
     max_undefined_bp_pct: float | None = None
     anti_averaging_down: bool | None = None
+    no_same_side_overlap: bool | None = None
+    max_underlying_daily_drop_pct: float | None = None
+    max_theme_bullish_bp_pct: float | None = None
+    max_portfolio_long_delta_pct: float | None = None
+    custom_theme_groups: str | None = None
     max_positions: int | None = None
     max_positions_per_symbol: int | None = None
     max_daily_loss_pct: float | None = None

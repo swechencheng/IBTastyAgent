@@ -721,7 +721,11 @@ def create_app(
         s: Session = Depends(get_session),
         rt: Runtime = Depends(get_runtime),
     ) -> ActionResult:
-        from ..ibkr.marketdata import get_vix_level
+        from ..ibkr.marketdata import (
+            get_underlying_daily_return,
+            get_underlying_price,
+            get_vix_level,
+        )
         from ..models import Strategy
         from ..risk.entry import check_order_entry
         from ..runner import make_placer
@@ -735,19 +739,42 @@ def create_app(
             client = app.state.client
             capital = rt.starting_capital
             cushion = None
+            spot_prices: dict[str, float] = {}
+            symbol_daily_returns: dict[str, float] = {}
             if client is not None:
                 cash = await client.get_account_cash_summary()
                 if not rt.use_custom_working_capital:
                     capital = cash.total_cash_usd
                 cushion = cash.cushion
+                mkt_ib = client.data_ib or client.active_trading_ib
                 if trade.strategy == Strategy.IRON_CONDOR:
-                    vix = await get_vix_level(client.data_ib or client.active_trading_ib)
+                    vix = await get_vix_level(mkt_ib)
                     rejection = iron_condor_vix_rejection(trade.strategy, vix, rt.strategy)
                     if rejection is not None:
                         raise HTTPException(409, rejection)
+                if mkt_ib is not None and hasattr(mkt_ib, "isConnected") and mkt_ib.isConnected():
+                    try:
+                        px = float(await get_underlying_price(mkt_ib, trade.symbol))
+                        if px > 0:
+                            spot_prices[trade.symbol] = px
+                        ret = await get_underlying_daily_return(
+                            mkt_ib, trade.symbol, current_price=spot_prices.get(trade.symbol)
+                        )
+                        if ret is not None:
+                            symbol_daily_returns[trade.symbol] = ret
+                    except Exception:
+                        pass
 
             def guard(t):
-                check_order_entry(ledger, t, rt, capital, cushion)
+                check_order_entry(
+                    ledger,
+                    t,
+                    rt,
+                    capital,
+                    cushion,
+                    spot_prices=spot_prices,
+                    symbol_daily_returns=symbol_daily_returns,
+                )
             try:
                 guard(trade)
             except ValueError as err:
@@ -1292,9 +1319,12 @@ def create_app(
             except (TypeError, ValueError) as e:
                 raise HTTPException(400, str(e)) from e
         if req.risk:
-            rt.risk = _apply_updates(
-                rt.risk, {k: v for k, v in req.risk.items() if k != "kill_switch"}
-            )
+            try:
+                rt.risk = _apply_updates(
+                    rt.risk, {k: v for k, v in req.risk.items() if k != "kill_switch"}
+                )
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, str(e)) from e
         st = getattr(rt, "settings", None)
         if st is None:
             from ..settings import load_settings
