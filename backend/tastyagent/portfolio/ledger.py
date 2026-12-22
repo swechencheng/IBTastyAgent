@@ -140,10 +140,11 @@ class Ledger:
         exit_reason: str,
         closed_at: datetime | None = None,
         kind: str = "closed",
+        fees: float = 0.0,
     ) -> None:
         trade.exit_debit = exit_debit
         trade.exit_reason = exit_reason
-        trade.realized_pnl = trade.entry_credit - exit_debit
+        trade.realized_pnl = trade.entry_credit - exit_debit - fees
         trade.status = TradeStatus.CLOSED
         trade.closed_at = closed_at or utcnow()
         self.s.commit()

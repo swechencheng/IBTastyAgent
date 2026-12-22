@@ -13,6 +13,7 @@ from ..models import (
     trade_dollar_delta,
 )
 from ..strategy.sizing import effective_buying_power
+from .contract_overlap import overlap_violation
 from .limits import PortfolioState, check_new_entry
 from .session import account_modes, session_losses, unverified_symbols
 
@@ -91,6 +92,23 @@ def account_exposure(ledger, mode, params, *, exclude_id=None):
     return exp.counts, exp.losing_symbols, exp.spread_bp_used, exp.undefined_bp_used
 
 
+def account_overlap(
+    ledger, mode, symbol, legs, *, own_id=None, account_positions=None
+) -> str | None:
+    """Why these legs clash with what the account already holds, if they do.
+
+    ``own_id`` names the lot the legs belong to or replace.
+    """
+    modes = account_modes(mode)
+    return overlap_violation(
+        symbol,
+        legs,
+        [lot for lot in ledger.open_trades() if lot.mode in modes],
+        own_id=own_id,
+        positions=account_positions,
+    )
+
+
 def check_order_entry(
     ledger,
     trade,
@@ -100,8 +118,14 @@ def check_order_entry(
     *,
     spot_prices: dict[str, float] | None = None,
     symbol_daily_returns: dict[str, float] | None = None,
+    account_positions=None,
 ):
-    """Recheck after candidate selection, including after waiting for approval."""
+    """Recheck after candidate selection, including after waiting for approval.
+
+    ``account_positions`` are the broker account's net positions. Other strategies
+    trade the same account, so they are only used to keep this entry off contracts
+    that someone else holds the other way, never as this strategy's own holdings.
+    """
     mode = runtime.mode
     if trade.mode not in account_modes(mode):
         raise ValueError("Pending trade belongs to a different trading environment")
@@ -113,6 +137,16 @@ def check_order_entry(
         raise ValueError(losses.halt_reason)
     if trade.symbol in unverified_symbols(ledger.s, mode):
         raise ValueError(f"{trade.symbol} has an unverified historical execution")
+    clash = account_overlap(
+        ledger,
+        mode,
+        trade.symbol,
+        trade.legs,
+        own_id=trade.id,
+        account_positions=account_positions,
+    )
+    if clash:
+        raise ValueError(clash)
     exp = detailed_account_exposure(
         ledger,
         mode,

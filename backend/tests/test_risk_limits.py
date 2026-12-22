@@ -11,7 +11,7 @@ from tastyagent.db.session import in_memory_session
 from tastyagent.ibkr.marketdata import get_underlying_daily_return
 from tastyagent.models import Action, OptionType, Strategy
 from tastyagent.portfolio.ledger import Ledger
-from tastyagent.risk.entry import check_order_entry
+from tastyagent.risk.entry import account_overlap, check_order_entry
 from tastyagent.risk.limits import PortfolioState, check_new_entry
 
 from .conftest import make_candidate, make_leg
@@ -283,6 +283,92 @@ def test_order_time_check_enforces_overlap_drop_theme_and_delta():
             spot_prices={"INTC": 58.51},
             symbol_daily_returns={"INTC": -0.0722},
         )
+
+
+def nvda_put_spread(short_strike, long_strike):
+    return make_candidate(
+        symbol="NVDA",
+        strategy=Strategy.PUT_CREDIT_SPREAD,
+        legs=(
+            make_leg(OptionType.PUT, short_strike, Action.SELL_TO_OPEN, -0.20),
+            make_leg(OptionType.PUT, long_strike, Action.BUY_TO_OPEN, -0.10),
+        ),
+        net_credit=100.0,
+        max_profit=100.0,
+        max_loss=400.0,
+        buying_power_reduction=400.0,
+        underlying_price=150.0,
+    )
+
+
+def test_order_time_check_refuses_a_leg_another_lot_holds_the_other_way():
+    ledger = Ledger(in_memory_session())
+    rt = Runtime(mode=TradingMode.SANDBOX, starting_capital=15_000.0)
+    held = ledger.record_planned(
+        nvda_put_spread(135.0, 130.0), 1, "held", TradingMode.SANDBOX
+    )
+    held.execution_verified = True
+    ledger.mark_open(held)
+    # The new spread is long the 135 put that the held lot is short.
+    pending = ledger.record_planned(
+        nvda_put_spread(145.0, 135.0), 1, "new", TradingMode.SANDBOX
+    )
+
+    with pytest.raises(ValueError, match=rf"Lot #{held.id} holds NVDA \S+ 135P"):
+        check_order_entry(ledger, pending, rt, 15_000.0)
+
+
+def test_order_time_check_refuses_a_leg_another_strategy_holds_the_other_way():
+    ledger = Ledger(in_memory_session())
+    rt = Runtime(mode=TradingMode.SANDBOX, starting_capital=15_000.0)
+    pending = ledger.record_planned(
+        nvda_put_spread(135.0, 130.0), 1, "new", TradingMode.SANDBOX
+    )
+    expiry = pending.legs[0].expiration.strftime("%Y%m%d")
+    short_elsewhere = SimpleNamespace(
+        contract=SimpleNamespace(
+            secType="OPT",
+            symbol="NVDA",
+            lastTradeDateOrContractMonth=expiry,
+            right="P",
+            strike=130.0,
+        ),
+        position=-1,
+    )
+
+    with pytest.raises(ValueError, match="another strategy on this account"):
+        check_order_entry(
+            ledger, pending, rt, 15_000.0, account_positions=[short_elsewhere]
+        )
+
+
+def test_a_roll_may_keep_its_own_legs_but_not_take_the_other_side_of_another_lot():
+    ledger = Ledger(in_memory_session())
+    held = ledger.record_planned(
+        nvda_put_spread(135.0, 130.0), 1, "held", TradingMode.SANDBOX
+    )
+    rolled = ledger.record_planned(
+        nvda_put_spread(150.0, 145.0), 1, "rolled", TradingMode.SANDBOX
+    )
+    for lot in (held, rolled):
+        lot.execution_verified = True
+        ledger.mark_open(lot)
+
+    def clash(candidate):
+        return account_overlap(
+            ledger,
+            TradingMode.SANDBOX,
+            candidate.symbol,
+            candidate.legs,
+            own_id=rolled.id,
+        )
+
+    # Rolling down to 145/140 only touches contracts no other lot holds.
+    assert clash(nvda_put_spread(145.0, 140.0)) is None
+    # Reversing its own 150/145 legs is the roll's own business.
+    assert clash(nvda_put_spread(145.0, 150.0)) is None
+    # 140/135 would be long the 135 put that the held lot is short.
+    assert f"Lot #{held.id}" in clash(nvda_put_spread(140.0, 135.0))
 
 
 async def test_get_underlying_daily_return_uses_last_bar_strictly_before_today():

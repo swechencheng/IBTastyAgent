@@ -54,6 +54,12 @@ def sandbox_client():
     )
 
 
+def close_open_lots(sf):
+    ledger = Ledger(sf())
+    for lot in ledger.open_trades():
+        ledger.close_trade(lot, 100.0, "closed before reset")
+
+
 def test_status():
     r = sandbox_client().get("/api/status")
     assert r.status_code == 200
@@ -363,6 +369,7 @@ def test_sandbox_reset_endpoint():
 
     sf = shared_factory()
     seed_open_and_closed(sf)
+    close_open_lots(sf)
 
     # Seed equity snapshot
     s = sf()
@@ -393,7 +400,7 @@ def test_sandbox_reset_endpoint():
     client = TestClient(app)
 
     # Verify data exists before reset
-    assert len(client.get("/api/positions").json()) == 1
+    assert client.get("/api/positions").json() == []
     assert len(client.get("/api/trades").json()) == 2
     assert len(client.get("/api/activity").json()) == 1
 
@@ -405,6 +412,7 @@ def test_sandbox_reset_endpoint():
     assert res["trades_deleted"] == 2
     assert res["decisions_deleted"] == 1
     assert res["orders_cancelled"] == 1
+    assert res["archive_path"] is None  # an in-memory ledger has no file to keep
 
     # Verify cancelOrder was called for TastyAgent order only
     mock_ib.cancelOrder.assert_called_once_with(mock_trade1.order)
@@ -421,6 +429,200 @@ def test_sandbox_reset_endpoint():
     assert pnl["open_count"] == 0
     assert pnl["closed_count"] == 0
     assert pnl["starting_capital"] == 15_000
+
+
+def test_sandbox_reset_is_refused_while_a_lot_is_open():
+    from unittest.mock import MagicMock
+
+    sf = shared_factory()
+    seed_open_and_closed(sf)
+    working_tp = MagicMock()
+    working_tp.order.orderRef = "TastyAgent_TP_1"
+    broker = MagicMock()
+    broker.active_trading_ib.isConnected.return_value = True
+    broker.active_trading_ib.openTrades.return_value = [working_tp]
+    client = TestClient(
+        create_app(
+            sf, Runtime(mode=TradingMode.SANDBOX, starting_capital=15_000), client=broker
+        )
+    )
+    held = client.get("/api/positions").json()[0]["id"]
+
+    refused = client.post("/api/sandbox/reset")
+
+    assert refused.status_code == 409
+    assert f"#{held}" in refused.json()["detail"]
+    broker.active_trading_ib.cancelOrder.assert_not_called()
+    assert len(client.get("/api/trades").json()) == 2
+
+
+def test_sandbox_reset_archives_the_ledger_file_before_wiping_it(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    ledger_file = tmp_path / "ledger.db"
+    engine = create_engine(
+        f"sqlite:///{ledger_file}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    init_db(engine)
+    sf = sessionmaker(bind=engine, expire_on_commit=False, future=True)
+    seed_open_and_closed(sf)
+    close_open_lots(sf)
+    client = TestClient(
+        create_app(sf, Runtime(mode=TradingMode.SANDBOX, starting_capital=15_000))
+    )
+
+    done = client.post("/api/sandbox/reset")
+
+    assert done.status_code == 200
+    archive = Path(done.json()["archive_path"])
+    assert archive.parent == tmp_path / "archive"
+    with closing(sqlite3.connect(archive)) as kept:
+        assert kept.execute("select count(*) from trades").fetchone() == (2,)
+    assert client.get("/api/trades").json() == []
+
+
+def take_profit_app(monkeypatch=None):
+    """An app over one verified open lot whose take-profit works at the test broker."""
+    from unittest.mock import MagicMock
+
+    from ib_async import Contract, LimitOrder, OrderStatus
+    from ib_async import Trade as BrokerTrade
+
+    sf = shared_factory()
+    ledger = Ledger(sf())
+    lot = ledger.record_planned(make_candidate(), 1, "held", TradingMode.SANDBOX)
+    lot.execution_verified = True
+    ledger.mark_open(lot)
+    lot.tp_order_id = "9"
+    ledger.s.commit()
+
+    order = LimitOrder(
+        "SELL",
+        1,
+        -1,
+        orderId=9,
+        clientId=55,
+        orderRef=f"TastyAgent_TP_{lot.id}",
+        account="DU1",
+    )
+    resting = BrokerTrade(
+        Contract(secType="BAG", symbol=lot.symbol), order, OrderStatus(status="Submitted")
+    )
+    book = [resting]
+    ib = MagicMock()
+    ib.isConnected.return_value = True
+    ib.client.clientId = 55
+    ib.managedAccounts.return_value = ["DU1"]
+    ib.fills.return_value = []
+    ib.reqAllOpenOrdersAsync = AsyncMock(side_effect=lambda: list(book))
+    ib.qualifyContractsAsync = AsyncMock()
+
+    def cancel(_):
+        resting.orderStatus.status = "Cancelled"
+        book.clear()
+
+    def place(contract, new_order):
+        new_order.orderId, new_order.permId = 10, 1010
+        return SimpleNamespace(
+            contract=contract,
+            order=new_order,
+            orderStatus=OrderStatus(status="Submitted"),
+            fills=[],
+        )
+
+    ib.cancelOrder.side_effect = cancel
+    ib.placeOrder.side_effect = place
+    broker = MagicMock()
+    broker.active_trading_ib = ib
+    broker.data_ib = ib
+    app = create_app(
+        sf, Runtime(mode=TradingMode.SANDBOX, starting_capital=1_000_000), client=broker
+    )
+    return TestClient(app), app, sf, lot.id, ib
+
+
+def lot_take_profit(sf, lot_id):
+    from tastyagent.db.models import Trade
+
+    return sf().get(Trade, lot_id).tp_order_id
+
+
+def test_take_profit_hold_cancels_the_order_and_release_attaches_a_new_one():
+    from tastyagent.execution.tp_suspension import suspended_until
+
+    client, _, sf, lot_id, ib = take_profit_app()
+
+    held = client.post(f"/api/trades/{lot_id}/take-profit/suspend?minutes=15")
+
+    assert held.status_code == 200
+    assert held.json()["cancelled_order_id"] == "9"
+    assert held.json()["suspended_until"] is not None
+    ib.cancelOrder.assert_called_once()
+    assert lot_take_profit(sf, lot_id) is None
+    assert suspended_until(sf(), lot_id) is not None
+
+    released = client.post(f"/api/trades/{lot_id}/take-profit/resume")
+
+    assert released.status_code == 200
+    assert released.json()["suspended_until"] is None
+    assert released.json()["tp_order_id"] == "10"
+    assert suspended_until(sf(), lot_id) is None
+    assert lot_take_profit(sf, lot_id) == "10"
+
+
+def test_take_profit_hold_is_refused_for_unknown_and_closed_lots():
+    client = sandbox_client()
+    assert client.post("/api/trades/999/take-profit/suspend").status_code == 404
+    closed = next(
+        t["id"] for t in client.get("/api/trades").json() if t["status"] == "closed"
+    )
+    assert client.post(f"/api/trades/{closed}/take-profit/suspend").status_code == 409
+
+
+def test_take_profit_hold_needs_the_broker_and_a_sane_duration():
+    client = sandbox_client()
+    held = next(
+        t["id"] for t in client.get("/api/trades").json() if t["status"] == "open"
+    )
+    assert client.post(f"/api/trades/{held}/take-profit/suspend").status_code == 503
+    too_long = client.post(f"/api/trades/{held}/take-profit/suspend?minutes=100000")
+    assert too_long.status_code == 422
+
+
+def test_take_profit_hold_waits_for_a_running_cycle():
+    from tastyagent.execution.tp_suspension import suspended_until
+
+    client, app, sf, lot_id, ib = take_profit_app()
+    app.state.order_lock = SimpleNamespace(locked=lambda: True)
+
+    busy = client.post(f"/api/trades/{lot_id}/take-profit/suspend")
+
+    assert busy.status_code == 409
+    ib.cancelOrder.assert_not_called()
+    assert suspended_until(sf(), lot_id) is None
+
+
+def test_take_profit_hold_is_withdrawn_when_the_cancel_is_unconfirmed(monkeypatch):
+    from tastyagent.execution import roll_orders
+    from tastyagent.execution.tp_suspension import suspended_until
+
+    client, _, sf, lot_id, _ = take_profit_app()
+    monkeypatch.setattr(
+        roll_orders,
+        "cancel_take_profit",
+        AsyncMock(side_effect=roll_orders.RollBlocked("cancel is unconfirmed")),
+    )
+
+    failed = client.post(f"/api/trades/{lot_id}/take-profit/suspend")
+
+    assert failed.status_code == 409
+    assert "unconfirmed" in failed.json()["detail"]
+    assert suspended_until(sf(), lot_id) is None
+    assert lot_take_profit(sf, lot_id) == "9"
 
 
 def test_settings_api_rejects_a_walk_interval_beyond_the_cap(tmp_path):

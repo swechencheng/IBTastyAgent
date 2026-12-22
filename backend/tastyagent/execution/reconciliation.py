@@ -83,6 +83,33 @@ def outstanding_tp_ref(ledger, trade_id, account):
     )
 
 
+def take_profit_owner(session, broker_trade, modes=None):
+    """The open lot whose take-profit this working order is.
+
+    ``modes`` limits the search to the trading modes that share the account.
+    """
+    query = select(Trade).where(
+        Trade.tp_order_id == str(broker_trade.order.orderId),
+        Trade.status == TradeStatus.OPEN,
+    )
+    if modes is not None:
+        query = query.where(Trade.mode.in_(modes))
+    return session.scalar(query.limit(1))
+
+
+def release_take_profit(ledger, cancelled, fills, *, account, modes=None, mode=None):
+    """Retire a take-profit IB has cancelled: its intent and its lot's record.
+
+    A take-profit from before intents existed has no intent to retire. Its lot
+    would keep the dead order id and never be given a new take-profit.
+    """
+    reconcile_broker_activity(ledger, [cancelled], fills, account=account, mode=mode)
+    owner = take_profit_owner(ledger.s, cancelled, modes)
+    if owner is not None:
+        owner.tp_order_id = None
+        ledger.s.commit()
+
+
 def prepare_order(
     ledger, trade, kind, *, account, replacement=None, reason="", order_ref=None
 ):
@@ -191,11 +218,25 @@ def _execution_time(value):
     return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
 
 
+def _fill_time(fill):
+    """When a fill happened, in naive UTC, from the clock that can be trusted.
+
+    ib_async reads a time IB sends without a zone as local time. A live report
+    from a gateway that reports UTC is then an hour or two early, and an entry
+    looks older than its own lot. A live fill carries the local receive time and
+    a replayed one IB's zone-qualified time, so the fill's own time is right in
+    both cases; the execution's time is the fallback.
+    """
+    return _execution_time(
+        getattr(fill, "time", None) or getattr(fill.execution, "time", None)
+    )
+
+
 def _capture(session, intent, fill):
     e, c = fill.execution, fill.contract
     if getattr(e, "acctNumber", None) != intent.account or not getattr(e, "execId", ""):
         return
-    ts = _execution_time(getattr(e, "time", None) or getattr(fill, "time", None))
+    ts = _fill_time(fill)
     if ts is None or getattr(c, "symbol", "") != intent.spec["symbol"]:
         return
     source = session.get(Trade, intent.trade_id)
@@ -516,7 +557,7 @@ def _legacy(ledger, ref, account, fills, mode):
 
     def matches(fill):
         e, c = fill.execution, fill.contract
-        ts = _execution_time(getattr(e, "time", None) or getattr(fill, "time", None))
+        ts = _fill_time(fill)
         return (
             getattr(e, "acctNumber", "") == account
             and getattr(e, "orderRef", "") == ref

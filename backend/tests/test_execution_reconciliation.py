@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
 import pytest
@@ -13,6 +13,8 @@ from tastyagent.execution.reconciliation import (
     pending_order,
     prepare_order,
     reconcile_broker_activity,
+    release_take_profit,
+    take_profit_owner,
 )
 from tastyagent.portfolio.ledger import Ledger
 
@@ -95,6 +97,80 @@ def test_close_only_on_exec_with_fee_and_replay_after_restart(db):
         assert lot.realized_pnl == pytest.approx(248.30)
         assert lot.commission == pytest.approx(1.70)
         assert len(list(s.scalars(select(BrokerExecution)))) == 1
+
+
+def test_a_live_fill_is_booked_at_its_receive_time_when_ib_reports_the_hour_wrong(db):
+    # ib_async reads a time IB sends without a zone as local time. From a gateway
+    # that reports UTC, a live fill then looks an hour older than its own lot.
+    with db() as s:
+        ledger = Ledger(s)
+        lot = position(ledger)
+        intent = prepare_order(ledger, lot, "close", account=ACCOUNT)
+        received = datetime.now(UTC)
+        live = fill(intent.order_ref, "live", 2, -1.25, "SLD")
+        live.execution.time = received - timedelta(hours=1)
+        live.time = received
+
+        reconcile_broker_activity(ledger, [], [live], account=ACCOUNT)
+
+        assert lot.status is TradeStatus.CLOSED
+        booked = s.scalars(select(BrokerExecution)).one()
+        assert booked.ts == received.replace(tzinfo=None)
+
+
+def cancelled_tp(ref, order_id):
+    return NS(
+        order=NS(orderRef=ref, orderId=order_id, account=ACCOUNT),
+        orderStatus=NS(status="Cancelled", filled=0),
+        fills=(),
+        log=(),
+    )
+
+
+def test_releasing_a_take_profit_retires_its_intent_and_frees_the_lot(db):
+    with db() as s:
+        ledger = Ledger(s)
+        lot = position(ledger)
+        intent = prepare_order(ledger, lot, "tp", account=ACCOUNT)
+        bind_order(ledger, intent, order_id=77, status="Submitted")
+        lot.tp_order_id = "77"
+        s.commit()
+
+        release_take_profit(
+            ledger, cancelled_tp(intent.order_ref, 77), [], account=ACCOUNT
+        )
+
+        assert intent.terminal and intent.status == "Cancelled"
+        assert lot.tp_order_id is None
+
+
+def test_releasing_a_take_profit_without_an_intent_still_frees_the_lot(db):
+    with db() as s:
+        ledger = Ledger(s)
+        lot = position(ledger)
+        lot.tp_order_id = "77"
+        s.commit()
+
+        release_take_profit(
+            ledger, cancelled_tp(f"TastyAgent_TP_{lot.id}", 77), [], account=ACCOUNT
+        )
+
+        assert lot.tp_order_id is None
+
+
+def test_a_working_take_profit_is_traced_to_its_open_lot_of_the_same_account(db):
+    with db() as s:
+        ledger = Ledger(s)
+        lot = position(ledger)
+        lot.tp_order_id = "77"
+        s.commit()
+        working = cancelled_tp("TastyAgent_TP_x", 77)
+
+        assert take_profit_owner(s, working, ("sandbox",)) is lot
+        assert take_profit_owner(s, working, ("live_auto",)) is None
+        assert take_profit_owner(s, cancelled_tp("TastyAgent_TP_x", 78)) is None
+        ledger.close_trade(lot, 10.0, "closed")
+        assert take_profit_owner(s, working, ("sandbox",)) is None
 
 
 def test_partial_roll_carries_basis_and_leaves_old_remainder(db):

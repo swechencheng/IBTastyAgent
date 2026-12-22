@@ -9,7 +9,7 @@ audit take-profit orders -> persist equity snapshot.
 from __future__ import annotations
 
 import asyncio
-from datetime import date
+from datetime import date, datetime
 import logging
 from typing import Optional
 
@@ -24,15 +24,19 @@ from .execution.executor import Executor
 from .execution import roll_orders
 from .execution.reconciliation import (
     bind_order, broker_account, outstanding_tp_ref, prepare_order, reconcile_broker_activity,
+    release_take_profit, take_profit_owner,
 )
 from .execution.exit_manager import (
     PositionMark,
     audit_take_profit_orders,
     manage_exits,
 )
+from .execution.expiry import settle_expired_lots
+from .market_calendar import ET
 from .ibkr.client import IBKRClient
 from .ibkr.marketdata import (
     get_option_chain_parameters,
+    get_underlying_close,
     get_underlying_daily_return,
     get_underlying_price,
     get_vix_level,
@@ -55,7 +59,12 @@ from .strategy.candidates import (
     generate_candidates,
     pick_expiration,
 )
-from .risk.entry import account_exposure, check_order_entry, detailed_account_exposure
+from .risk.entry import (
+    account_exposure,
+    account_overlap,
+    check_order_entry,
+    detailed_account_exposure,
+)
 from .risk.session import account_modes, session_losses, unverified_symbols, unverified_trades
 from .strategy.exits import RollKind
 from .strategy.guardrails import (
@@ -769,6 +778,7 @@ async def run_one_cycle(
     # 3. Position & Exit Management (with Attached Take-Profit)
     exit_outcomes = []
     tp_alerts = []
+    expiry_alerts = []
     placer = make_placer(client, runtime) if runtime.mode in (
         TradingMode.SANDBOX, TradingMode.LIVE_AUTO
     ) else runtime.placer
@@ -797,6 +807,15 @@ async def run_one_cycle(
                 and not any(leg_key(trade.symbol, leg) in uncertain_legs for leg in trade.legs)
             )
 
+        def manages_take_profit(broker_trade):
+            """Whether this cycle manages the lot that owns a working take-profit.
+
+            Only such a take-profit is attached again by the audit after another
+            lot's exit made room by cancelling it.
+            """
+            owner = take_profit_owner(session, broker_trade, modes)
+            return owner is not None and eligible(owner)
+
         async def submit_management(trade, mark_cost, reason, replacement=None, staged=None):
             if replacement is not None and staged is None:
                 return await roll_orders.walk_roll_order(
@@ -808,6 +827,7 @@ async def run_one_cycle(
                     reason=reason,
                     account=account,
                     mode=runtime.mode,
+                    may_suspend=manages_take_profit,
                 )
             from uuid import uuid4
             kind = "roll" if replacement else "close"
@@ -844,10 +864,20 @@ async def run_one_cycle(
                     trade.tp_order_id = None
                     ledger.s.commit()
 
+            def release_sibling_tp(cancelled):
+                # Retire the other lot's take-profit now, so the audit can attach
+                # a new one as soon as nothing opposes it.
+                release_take_profit(
+                    ledger, cancelled, ib.fills(), account=account, modes=modes,
+                    mode=runtime.mode,
+                )
+
             try:
                 bt = await roll_orders.submit_prepared_order(
                     placer, trade, prepared, tp_order_ref=tp_ref,
                     on_tp_cancelled=confirm_tp_cancel,
+                    on_sibling_tp_cancelled=release_sibling_tp,
+                    may_suspend=manages_take_profit,
                 )
             except roll_orders.RollBlocked as err:
                 bind_order(ledger, intent, status="Aborted")
@@ -874,6 +904,28 @@ async def run_one_cycle(
                 return None
             if any(leg_key(new_cand.symbol, leg) in uncertain_legs for leg in new_cand.legs):
                 raise roll_orders.RollBlocked("Replacement overlaps a pending historical execution")
+            clash = account_overlap(
+                ledger, runtime.mode, new_cand.symbol, new_cand.legs, own_id=trade.id
+            )
+            if clash:
+                logger.warning(
+                    "Roll candidate for Trade #%s refused: %s; skipping roll",
+                    trade.id,
+                    clash,
+                )
+                return None
+            # The ledger is certain; what the account implies about other strategies
+            # is an inference. Hold and retry rather than fall back to a close.
+            foreign = account_overlap(
+                ledger,
+                runtime.mode,
+                new_cand.symbol,
+                new_cand.legs,
+                own_id=trade.id,
+                account_positions=ib.positions(account),
+            )
+            if foreign:
+                raise roll_orders.RollBlocked(f"Replacement refused: {foreign}")
 
             orig_exp = min(
                 (leg.expiration for leg in trade.legs), default=date.today()
@@ -904,6 +956,15 @@ async def run_one_cycle(
                 return await submit_management(
                     trade, mark.cost_to_close, "Close for staged expiry roll", staged=new_cand,
                 )
+
+        # Options that have expired cannot be marked, closed or rolled any more:
+        # book them before the exit rules look at the open lots.
+        expiry_alerts = await settle_expired_lots(
+            ledger,
+            lambda symbol, day: get_underlying_close(client.data_ib or ib, symbol, day),
+            today=datetime.now(ET).date(),
+            eligible=eligible,
+        )
 
         exit_outcomes = await manage_exits(
             ledger,
@@ -955,6 +1016,7 @@ async def run_one_cycle(
                 cushion,
                 spot_prices=spot_prices,
                 symbol_daily_returns=symbol_daily_returns,
+                account_positions=ib.positions(account),
             )
 
         placer.entry_guard = guarded_entry
@@ -1125,7 +1187,7 @@ async def run_one_cycle(
         "rejected": len(result.rejected),
         "exits": [o.__dict__ for o in exit_outcomes],
         "closed": sum(1 for o in exit_outcomes if o.action == "closed"),
-        "alerts": tp_alerts,
+        "alerts": expiry_alerts + tp_alerts,
         "outcomes": [o.__dict__ for o in outcomes],
         "commentary": losses.halt_reason or result.commentary,
         "net_liq": net_liq,

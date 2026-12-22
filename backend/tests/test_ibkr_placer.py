@@ -18,6 +18,7 @@ def mock_client():
     client.data_ib = MagicMock()
     client.trading_ib.managedAccounts.return_value = ["DU123456"]
     client.trading_ib.qualifyContractsAsync = AsyncMock()
+    client.trading_ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
     client.data_ib.qualifyContractsAsync = AsyncMock()
     client.trading_ib.whatIfOrderAsync = AsyncMock(
         return_value=MagicMock(
@@ -276,6 +277,7 @@ async def test_placer_opens_and_closes_single_leg_naked_put_as_direct_option():
 
     ib = _MagicMock()
     ib.errorEvent = _DummyErrorEvent()
+    ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
 
     async def _qualify(opt):
         opt.conId = 8675309
@@ -392,6 +394,7 @@ async def test_placer_error_202_scoped_and_cancellation_cancels_open_order():
     canceled_orders: list = []
     ib = _MagicMock()
     ib.errorEvent = _DummyErrorEvent()
+    ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
 
     async def _qualify(opt):
         opt.conId = 555

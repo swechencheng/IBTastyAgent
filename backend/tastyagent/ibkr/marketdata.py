@@ -172,6 +172,51 @@ async def get_underlying_daily_return(
         return None
 
 
+# IB serves daily bars for at most this many calendar days per request.
+MAX_HISTORY_DAYS = 365
+
+
+async def get_underlying_close(
+    ib: IB,
+    symbol: str,
+    day: date,
+    *,
+    today: Optional[date] = None,
+    timeout: float = 6.0,
+) -> Optional[float]:
+    """Closing price of the underlying on ``day`` from RTH daily bars, or None.
+
+    None means "not known": no bar for that day, or IB did not answer.
+    """
+    from ..market_calendar import ET
+
+    span = ((today or datetime.now(ET).date()) - day).days + 3
+    if span > MAX_HISTORY_DAYS:
+        return None
+    contract = Stock(symbol, "SMART", "USD")
+    try:
+        await asyncio.wait_for(ib.qualifyContractsAsync(contract), timeout=timeout / 2)
+        bars = await asyncio.wait_for(
+            ib.reqHistoricalDataAsync(
+                contract,
+                endDateTime="",
+                durationStr=f"{max(5, span)} D",
+                barSizeSetting="1 day",
+                whatToShow="TRADES",
+                useRTH=True,
+            ),
+            timeout=timeout,
+        )
+    except (TimeoutError, ConnectionError, OSError, ValueError) as err:
+        logger.warning("Closing price lookup failed for %s on %s: %r", symbol, day, err)
+        return None
+    for bar in bars or ():
+        if _parse_bar_date(getattr(bar, "date", None)) == day:
+            close = float(bar.close)
+            return close if math.isfinite(close) and close > 0 else None
+    return None
+
+
 async def get_option_chain_parameters(
     ib: IB, symbol: str, timeout: float = 10.0
 ) -> Tuple[List[str], List[float]]:

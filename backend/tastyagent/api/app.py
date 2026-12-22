@@ -11,17 +11,20 @@ from dataclasses import asdict, fields, replace
 from datetime import date, datetime
 import logging
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ..config import TradingMode
 from ..db.models import BrokerExecution, Decision, EquitySnapshot, ExecutionOrder, Trade, TradeEvent, TradeStatus
+from ..db.session import archive_database
 from ..decision.context import DEFAULT_WATCHLIST
+from ..execution import tp_suspension
 from ..execution.executor import Executor
 from ..portfolio import benchmark as bench
 from ..portfolio.ledger import Ledger
@@ -54,6 +57,7 @@ from .schemas import (
     RankedSymbol,
     ReasoningItem,
     ResetSandboxOut,
+    TakeProfitHoldOut,
     SchedulerConfig,
     SettingsOut,
     SettingsUpdate,
@@ -608,6 +612,23 @@ def create_app(
             raise HTTPException(409, "Select sandbox mode before resetting its ledger")
         if app.state.order_lock.locked():
             raise HTTPException(409, "A trading cycle is in progress")
+        held = list(
+            s.scalars(
+                select(Trade.id).where(
+                    Trade.mode == TradingMode.SANDBOX.value,
+                    Trade.status.in_((TradeStatus.OPEN, TradeStatus.WORKING)),
+                )
+            )
+        )
+        if held:
+            # The broker keeps every position the ledger forgets, and nothing would
+            # manage or even recognise it afterwards.
+            lots = ", ".join(f"#{trade_id}" for trade_id in held)
+            raise HTTPException(
+                409,
+                f"Close or cancel sandbox lots {lots} first: a reset would leave"
+                " their broker positions untracked",
+            )
         unresolved = s.scalar(
             select(ExecutionOrder.id)
             .join(Trade, Trade.id == ExecutionOrder.trade_id)
@@ -617,8 +638,16 @@ def create_app(
         if unresolved is not None:
             raise HTTPException(409, "Resolve outstanding sandbox orders before resetting the ledger")
         logger = logging.getLogger("tastyagent.api")
+        try:
+            archive = archive_database(s.get_bind(), "reset")
+        except (OSError, sqlite3.Error) as err:
+            raise HTTPException(
+                500, f"Could not archive the ledger; nothing was reset: {err}"
+            ) from err
         logger.info(
             "Executing Sandbox Reset: wiping sandbox trades, decisions, events, and canceling broker orders..."
+            " Ledger archived to %s",
+            archive,
         )
 
         orders_cancelled = 0
@@ -713,6 +742,124 @@ def create_app(
             trades_deleted=trades_count,
             decisions_deleted=decisions_count,
             orders_cancelled=orders_cancelled,
+            archive_path=str(archive) if archive else None,
+        )
+
+    def _open_lot(s: Session, trade_id: int) -> Trade:
+        trade = Ledger(s).get(trade_id)
+        if trade is None:
+            raise HTTPException(404, "No such trade")
+        if trade.status is not TradeStatus.OPEN:
+            raise HTTPException(409, "Only an open lot has a take-profit to hold")
+        return trade
+
+    def _trading_session():
+        """The broker client, its trading socket and account, or 503."""
+        from ..execution.reconciliation import broker_account
+
+        client = getattr(app.state, "client", None)
+        ib = getattr(client, "active_trading_ib", None) if client is not None else None
+        if ib is None or not ib.isConnected():
+            raise HTTPException(503, "No broker connection")
+        account = broker_account(client)
+        if not account:
+            raise HTTPException(503, "No broker account")
+        if app.state.order_lock.locked():
+            raise HTTPException(409, "A trading cycle is in progress; retry shortly")
+        return client, ib, account
+
+    @app.post(
+        "/api/trades/{trade_id}/take-profit/suspend",
+        response_model=TakeProfitHoldOut,
+    )
+    async def suspend_take_profit(
+        trade_id: int,
+        minutes: int = Query(15, ge=1, le=tp_suspension.MAX_MINUTES),
+        s: Session = Depends(get_session),
+        rt: Runtime = Depends(get_runtime),
+    ) -> TakeProfitHoldOut:
+        """Cancel the lot's take-profit and keep the audit from attaching a new one.
+
+        IB allows one side per option contract in the account. While the hold lasts,
+        another strategy on the shared account can trade the other side of the lot's
+        contracts, for example buy back a short that is netted against our long leg.
+        """
+        from ..execution import roll_orders
+        from ..execution.reconciliation import (
+            outstanding_tp_ref,
+            reconcile_broker_activity,
+        )
+        from ..runner import make_placer
+
+        trade = _open_lot(s, trade_id)
+        client, ib, account = _trading_session()
+        async with app.state.order_lock:
+            ledger = Ledger(s)
+            until = tp_suspension.suspend(ledger, trade, minutes)
+            try:
+                cancelled = await roll_orders.cancel_take_profit(
+                    make_placer(client, rt),
+                    trade,
+                    account,
+                    tp_order_ref=outstanding_tp_ref(ledger, trade.id, account),
+                )
+            except roll_orders.RollBlocked as err:
+                tp_suspension.resume(ledger, trade)
+                raise HTTPException(409, f"Take-profit kept: {err}") from err
+            if cancelled is None:
+                return TakeProfitHoldOut(
+                    trade_id=trade.id,
+                    suspended_until=until,
+                    message="No take-profit was working; none is attached during the hold",
+                )
+            order_id = str(cancelled.order.orderId)
+            reconcile_broker_activity(
+                ledger, [cancelled], ib.fills(), account=account, mode=rt.mode
+            )
+            if str(trade.tp_order_id) == order_id:
+                trade.tp_order_id = None
+                s.commit()
+            ended = cancelled.orderStatus.status
+            return TakeProfitHoldOut(
+                trade_id=trade.id,
+                suspended_until=until,
+                cancelled_order_id=order_id,
+                message=f"Take-profit {order_id} ended as {ended}; hold in force",
+            )
+
+    @app.post(
+        "/api/trades/{trade_id}/take-profit/resume",
+        response_model=TakeProfitHoldOut,
+    )
+    async def resume_take_profit(
+        trade_id: int,
+        s: Session = Depends(get_session),
+        rt: Runtime = Depends(get_runtime),
+    ) -> TakeProfitHoldOut:
+        """End the lot's hold and attach its take-profit again right away."""
+        from ..runner import make_placer
+
+        trade = _open_lot(s, trade_id)
+        client, _, _ = _trading_session()
+        async with app.state.order_lock:
+            tp_suspension.resume(Ledger(s), trade)
+            try:
+                tp_id = await make_placer(client, rt).attach_take_profit(trade)
+            except (RuntimeError, ConnectionError, TimeoutError, OSError) as err:
+                logging.getLogger("tastyagent.api").warning(
+                    "Take-profit of trade %s not attached on release: %r", trade.id, err
+                )
+                tp_id = None
+            s.commit()
+        return TakeProfitHoldOut(
+            trade_id=trade.id,
+            suspended_until=None,
+            tp_order_id=tp_id,
+            message=(
+                f"Take-profit {tp_id} attached"
+                if tp_id
+                else "Hold released; the next cycle attaches the take-profit"
+            ),
         )
 
     @app.post("/api/approvals/{trade_id}/approve", response_model=ActionResult)
@@ -721,6 +868,7 @@ def create_app(
         s: Session = Depends(get_session),
         rt: Runtime = Depends(get_runtime),
     ) -> ActionResult:
+        from ..execution.reconciliation import broker_account
         from ..ibkr.marketdata import (
             get_underlying_daily_return,
             get_underlying_price,
@@ -765,6 +913,13 @@ def create_app(
                     except Exception:
                         pass
 
+            account_positions = None
+            trading_ib = client.active_trading_ib if client is not None else None
+            if trading_ib is not None and trading_ib.isConnected():
+                account = broker_account(client)
+                if account:
+                    account_positions = trading_ib.positions(account)
+
             def guard(t):
                 check_order_entry(
                     ledger,
@@ -774,6 +929,7 @@ def create_app(
                     cushion,
                     spot_prices=spot_prices,
                     symbol_daily_returns=symbol_daily_returns,
+                    account_positions=account_positions,
                 )
             try:
                 guard(trade)

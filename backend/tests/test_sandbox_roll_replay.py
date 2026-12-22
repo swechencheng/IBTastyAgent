@@ -75,6 +75,7 @@ async def test_defensive_roll_cycle_with_reject_and_partial_fill(
     ib.reqAllOpenOrdersAsync = AsyncMock(return_value=[])
     ib.fills.return_value = []
     ib.trades.return_value = []
+    ib.positions.return_value = []
     client = SimpleNamespace(
         account="paper-test",
         active_trading_ib=ib,

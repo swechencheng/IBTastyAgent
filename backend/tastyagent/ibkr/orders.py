@@ -66,6 +66,15 @@ def _single_leg_close_action(single_leg_open_action: str) -> str:
     return "BUY" if single_leg_open_action.upper() == "SELL" else "SELL"
 
 
+def closing_tp_action(*, is_combo: bool, single_leg_open_action: str) -> str:
+    """Direction of the order that closes a lot.
+
+    A combination was opened by buying its BAG, so selling the BAG closes it. A
+    single leg closes with the reverse of its opening action.
+    """
+    return "SELL" if is_combo else _single_leg_close_action(single_leg_open_action)
+
+
 def _make_limit_order(
     *,
     action: str,
@@ -147,12 +156,10 @@ def build_closing_tp_order(
     Single leg: opened via SELL at +credit -> close via BUY Option at +debit.
     """
     debit = round(float(tp_debit_per_share), 2)
-    if is_combo:
-        action = "SELL"
-        limit_price = -debit
-    else:
-        action = _single_leg_close_action(single_leg_open_action)
-        limit_price = debit
+    action = closing_tp_action(
+        is_combo=is_combo, single_leg_open_action=single_leg_open_action
+    )
+    limit_price = -debit if is_combo else debit
 
     return _make_limit_order(
         action=action,

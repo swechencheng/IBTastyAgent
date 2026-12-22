@@ -16,14 +16,17 @@ from ib_async import Trade as BrokerTrade
 
 from ..db.models import Trade
 from ..ibkr.client import order_lookup_lock
+from ..ibkr.order_sides import leg_sides
 from ..ibkr.orders import build_opening_credit_order, build_trade_contract
 from ..ibkr.placer import (
     CANCEL_CONFIRM_TIMEOUT_SECONDS,
     EXECUTION_POLL_SECONDS,
     EXECUTION_WAIT_SECONDS,
+    ORDER_LOOKUP_TIMEOUT_SECONDS,
     IBKRPlacer,
 )
 from ..models import Action, CandidateTrade
+from ..risk.session import account_modes
 from ..scheduler import is_market_open
 from .reconciliation import (
     CANCELLED,
@@ -32,6 +35,7 @@ from .reconciliation import (
     outstanding_tp_ref,
     prepare_order,
     reconcile_broker_activity,
+    release_take_profit,
 )
 
 
@@ -228,18 +232,20 @@ async def prepare_close_order(
 
 def _directions(contract, order):
     """IBKR interprets every BAG leg relative to the parent order's direction."""
-    if order.action not in ("BUY", "SELL"):
-        raise RollBlocked("Broker returned an unknown order direction")
-    buy = order.action == "BUY"
-    if contract.secType == "BAG":
-        return {
-            leg.conId: (leg.action == "BUY") == buy for leg in contract.comboLegs or ()
-        }
-    return {contract.conId: buy}
+    try:
+        return leg_sides(contract, order.action)
+    except ValueError as err:
+        raise RollBlocked("Broker returned an unknown order direction") from err
 
 
-def _check_foreign_orders(working, prepared, own_tps):
+def _check_foreign_orders(working, prepared, own_tps, is_sibling_tp=None):
+    """Raise for an order in the way of the prepared one.
+
+    Return the take-profits of other lots that are in its way and that the caller
+    may suspend, when ``is_sibling_tp`` tells them apart.
+    """
     wish = _directions(prepared.contract, prepared.order)
+    siblings = []
     for broker_trade in working:
         if broker_trade in own_tps:
             continue
@@ -261,9 +267,13 @@ def _check_foreign_orders(working, prepared, own_tps):
             continue
         existing = _directions(contract, order)
         if any(wish[key] != existing[key] for key in wish.keys() & existing.keys()):
+            if is_sibling_tp is not None and is_sibling_tp(broker_trade):
+                siblings.append(broker_trade)
+                continue
             raise RollBlocked(
                 f"Conflicting working order {order.orderId} on an adjustment leg"
             )
+    return siblings
 
 
 def _is_own_tp(broker_trade, trade, account, client_id, tp_order_ref):
@@ -290,6 +300,112 @@ def _filled(tp):
     return bool(tp.fills or tp.orderStatus.filled or tp.orderStatus.status == "Filled")
 
 
+# Statuses with which IB confirms that it has cancelled an order.
+ENDED = frozenset({"Cancelled", "ApiCancelled"})
+# IB reports an order it rejected as Inactive; ib_async alone marks it Cancelled.
+DEAD = ENDED | {"Inactive"}
+
+
+def _undecided(history, on_record):
+    """This lot's take-profits from the socket cache that can still matter.
+
+    With a take-profit on record, the cache holds that one order and its recorded
+    cancellation must be confirmed. With none on record, the cache holds the lot's
+    earlier attempts: IB leaves one dead order there for every take-profit it
+    rejected. Ended without a fill and absent from IB's working orders, such an
+    order can no longer change the position and is no reason to stop a close.
+    """
+    if on_record:
+        return history
+    return [tp for tp in history if _filled(tp) or tp.orderStatus.status not in DEAD]
+
+
+def _is_sibling_tp(broker_trade, account, client_id):
+    """Another lot's take-profit that this client placed and may therefore cancel."""
+    order = broker_trade.order
+    return (
+        order.account == account
+        and getattr(order, "clientId", None) == client_id
+        and (order.orderRef or "").lower().startswith("tastyagent_tp_")
+    )
+
+
+async def _suspend(ib, take_profits, timeout, on_cancelled=None):
+    """Cancel other lots' take-profits and wait until IB confirms every cancel.
+
+    IB allows one side per option contract, so they cannot rest while the prepared
+    order works. Every take-profit IB confirms as cancelled is reported through
+    ``on_cancelled``, also when another one fails, so that the audit can attach a
+    new one as soon as nothing opposes it.
+    """
+    blocked = RollBlocked(
+        "Take-profit of another lot is in the way and its cancellation is"
+        " unconfirmed or it filled"
+    )
+    if any(_filled(tp) for tp in take_profits):
+        raise blocked
+    for tp in take_profits:
+        if tp.orderStatus.status not in ENDED | {"PendingCancel"}:
+            ib.cancelOrder(tp.order)
+    deadline = monotonic() + timeout
+    try:
+        while any(tp.orderStatus.status not in ENDED for tp in take_profits):
+            if any(_filled(tp) for tp in take_profits) or monotonic() >= deadline:
+                raise blocked
+            await asyncio.sleep(min(0.05, timeout))
+        if any(_filled(tp) for tp in take_profits):
+            raise blocked
+    finally:
+        if on_cancelled is not None:
+            for tp in take_profits:
+                if tp.orderStatus.status in ENDED:
+                    on_cancelled(tp)
+
+
+async def cancel_take_profit(
+    placer: IBKRPlacer,
+    trade: Trade,
+    account: str,
+    *,
+    tp_order_ref: str | None = None,
+    timeout: float = CANCEL_CONFIRM_TIMEOUT_SECONDS,
+) -> BrokerTrade | None:
+    """Cancel the lot's working take-profit and return it once IB has ended it.
+
+    Returns None when IB works no take-profit for the lot. A take-profit that fills
+    before the cancel arrives is returned as well: its status tells the two apart.
+    """
+    ib = placer.ib
+    try:
+        async with order_lookup_lock():
+            working = await asyncio.wait_for(
+                ib.reqAllOpenOrdersAsync(), ORDER_LOOKUP_TIMEOUT_SECONDS
+            )
+    except (TimeoutError, ConnectionError, OSError) as err:
+        raise RollBlocked("Could not verify outstanding broker orders") from err
+    own = [
+        t
+        for t in working
+        if _is_own_tp(t, trade, account, ib.client.clientId, tp_order_ref)
+    ]
+    if not own:
+        return None
+    if len(own) > 1:
+        raise RollBlocked("Multiple take-profit orders require reconciliation")
+    tp = own[0]
+    over = ENDED | {"Filled"}
+    if tp.orderStatus.status not in over | {"PendingCancel"}:
+        ib.cancelOrder(tp.order)
+    deadline = monotonic() + timeout
+    while tp.orderStatus.status not in over:
+        if monotonic() >= deadline:
+            raise RollBlocked(
+                f"Cancellation of take-profit {tp.order.orderId} is unconfirmed"
+            )
+        await asyncio.sleep(min(0.05, timeout))
+    return tp
+
+
 async def submit_prepared_order(
     placer: IBKRPlacer,
     trade: Trade,
@@ -299,8 +415,15 @@ async def submit_prepared_order(
     tp_order_ref: str | None = None,
     timeout: float = 8.0,
     on_tp_cancelled: Callable[[BrokerTrade], None] | None = None,
+    on_sibling_tp_cancelled: Callable[[BrokerTrade], None] | None = None,
+    may_suspend: Callable[[BrokerTrade], bool] | None = None,
 ) -> BrokerTrade:
     """Cancel only our own TP. Cancellation, timeout and partial fills cannot imply a close.
+
+    A take-profit of another lot that rests on the other side of one of the order's
+    contracts is suspended first, if ``may_suspend`` allows it: IB allows one side
+    per option contract. Nothing is cancelled before every check that needs no
+    cancellation has passed, and this lot's own take-profit is cancelled last.
 
     The caller persists the intent and reserved broker ID before invoking this method.
     A broker placement exception can mean delivery was uncertain; reconcile by reference.
@@ -316,6 +439,11 @@ async def submit_prepared_order(
         except (TimeoutError, ConnectionError, OSError) as err:
             raise RollBlocked("Could not verify outstanding broker orders") from err
 
+    def suspendable(broker_trade):
+        return _is_sibling_tp(broker_trade, account, client_id) and (
+            may_suspend is None or may_suspend(broker_trade)
+        )
+
     working = await working_orders()
     cached = list(ib.trades())
     if any(t.order.orderRef == prepared.order.orderRef for t in cached):
@@ -323,33 +451,21 @@ async def submit_prepared_order(
     own_tps = [
         t for t in working if _is_own_tp(t, trade, account, client_id, tp_order_ref)
     ]
-    _check_foreign_orders(working, prepared, own_tps)
-    known = own_tps or [
-        t for t in cached if _is_own_tp(t, trade, account, client_id, tp_order_ref)
-    ]
+    siblings = _check_foreign_orders(working, prepared, own_tps, suspendable)
+    known = own_tps or _undecided(
+        [t for t in cached if _is_own_tp(t, trade, account, client_id, tp_order_ref)],
+        on_record=bool(trade.tp_order_id or tp_order_ref),
+    )
     if len(known) > 1:
         raise RollBlocked("Multiple take-profit orders require reconciliation")
-    if known:
-        tp = known[0]
+    tp = known[0] if known else None
+    if tp is not None:
         if _filled(tp):
             raise RollBlocked(
                 "Take-profit has executions; reconcile remaining position"
             )
-        cancelled = {"Cancelled", "ApiCancelled"}
-        if tp.orderStatus.status not in cancelled:
-            if not own_tps:
-                raise RollBlocked("Take-profit cancellation is not confirmed")
-            if tp.orderStatus.status != "PendingCancel":
-                ib.cancelOrder(tp.order)
-            deadline = monotonic() + timeout
-            while tp.orderStatus.status not in cancelled:
-                if _filled(tp) or monotonic() >= deadline:
-                    raise RollBlocked(
-                        "Take-profit cancellation unconfirmed or partially filled"
-                    )
-                await asyncio.sleep(min(0.05, timeout))
-        if _filled(tp):
-            raise RollBlocked("Take-profit filled during cancellation")
+        if tp.orderStatus.status not in ENDED and not own_tps:
+            raise RollBlocked("Take-profit cancellation is not confirmed")
     elif (trade.tp_order_id or tp_order_ref) and (
         not trade.tp_order_id or str(tp_cancelled_id) != str(trade.tp_order_id)
     ):
@@ -357,15 +473,31 @@ async def submit_prepared_order(
             f"No broker acknowledgement for take-profit {trade.tp_order_id}"
         )
 
-    if own_tps:
+    if siblings:
+        await _suspend(ib, siblings, timeout, on_sibling_tp_cancelled)
+    if tp is not None:
+        if tp.orderStatus.status not in ENDED:
+            if tp.orderStatus.status != "PendingCancel":
+                ib.cancelOrder(tp.order)
+            deadline = monotonic() + timeout
+            while tp.orderStatus.status not in ENDED:
+                if _filled(tp) or monotonic() >= deadline:
+                    raise RollBlocked(
+                        "Take-profit cancellation unconfirmed or partially filled"
+                    )
+                await asyncio.sleep(min(0.05, timeout))
+        if _filled(tp):
+            raise RollBlocked("Take-profit filled during cancellation")
+
+    if own_tps or siblings:
         working = await working_orders()
         if any(_is_own_tp(t, trade, account, client_id, tp_order_ref) for t in working):
             raise RollBlocked("Broker still reports the take-profit as working")
-        if _filled(own_tps[0]):
+        if own_tps and _filled(own_tps[0]):
             raise RollBlocked("Take-profit filled during cancellation")
         _check_foreign_orders(working, prepared, [])
-    if known and on_tp_cancelled is not None:
-        on_tp_cancelled(known[0])
+    if tp is not None and on_tp_cancelled is not None:
+        on_tp_cancelled(tp)
     return ib.placeOrder(prepared.contract, prepared.order)
 
 
@@ -381,6 +513,7 @@ async def walk_roll_order(
     mode: Any = None,
     min_credit_per_share: float = 0.0,
     cancel_timeout: float | None = None,
+    may_suspend: Callable[[BrokerTrade], bool] | None = None,
 ) -> str:
     """Walk an atomic credit roll from combo mid down to its 90%-mid floor.
 
@@ -473,6 +606,18 @@ async def walk_roll_order(
                 trade.tp_order_id = None
                 ledger.s.commit()
 
+        def release_sibling_tp(cancelled: BrokerTrade) -> None:
+            # Retire the other lot's take-profit now, so the audit can attach a
+            # new one as soon as nothing opposes it.
+            release_take_profit(
+                ledger,
+                cancelled,
+                ib.fills(),
+                account=account,
+                modes=account_modes(mode) if mode is not None else None,
+                mode=mode,
+            )
+
         try:
             bt = await submit_prepared_order(
                 placer,
@@ -481,6 +626,8 @@ async def walk_roll_order(
                 tp_cancelled_id=last_cancelled_tp_id,
                 tp_order_ref=tp_ref,
                 on_tp_cancelled=confirm_tp_cancel,
+                on_sibling_tp_cancelled=release_sibling_tp,
+                may_suspend=may_suspend,
             )
         except RollBlocked as err:
             bind_order(ledger, intent, status="Aborted")

@@ -26,6 +26,7 @@ from tastyagent.execution.reconciliation import pending_order
 from tastyagent.execution.roll_orders import (
     RollBlocked,
     UnsupportedRoll,
+    cancel_take_profit,
     prepare_close_order,
     prepare_roll_order,
     roll_walk_credits,
@@ -238,6 +239,272 @@ async def test_prior_confirmed_cancel_allows_submit_but_foreign_order_cannot_be_
     placer.ib.reqAllOpenOrdersAsync.return_value = []
     await submit_prepared_order(placer, old, p, tp_cancelled_id="9")
     placer.ib.placeOrder.assert_called_once()
+
+
+def cached_tp(old, order_id, status="Cancelled", filled=0):
+    """One take-profit attempt of the lot as the socket session remembers it."""
+    order = LimitOrder(
+        "SELL",
+        old.contracts,
+        -1,
+        orderId=order_id,
+        clientId=55,
+        orderRef=f"TastyAgent_TP_{old.id}_{order_id}",
+        account="paper",
+    )
+    return Trade(
+        Contract(secType="BAG", symbol=old.symbol),
+        order,
+        OrderStatus(status=status, filled=filled),
+    )
+
+
+async def unprotected_close_fixture(*cached):
+    """A lot with no take-profit on record: IB rejected every attempt."""
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    placer.ib.trades.return_value = [cached_tp(old, *args) for args in cached]
+    return placer, old, p
+
+
+async def test_rejected_take_profits_left_in_the_cache_do_not_block_the_close():
+    placer, old, p = await unprotected_close_fixture((5896,), (5918,), (5931,))
+    await submit_prepared_order(placer, old, p)
+    placer.ib.cancelOrder.assert_not_called()
+    placer.ib.placeOrder.assert_called_once_with(p.contract, p.order)
+
+
+async def test_executed_take_profit_among_rejected_ones_blocks_as_executed():
+    placer, old, p = await unprotected_close_fixture((5896,), (5918, "Filled", 1))
+    with pytest.raises(RollBlocked, match="executions"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_partly_filled_cancelled_take_profit_among_rejected_ones_blocks():
+    placer, old, p = await unprotected_close_fixture((5896,), (5918, "Cancelled", 0.5))
+    with pytest.raises(RollBlocked, match="executions"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_unconfirmed_take_profit_among_rejected_ones_blocks_as_unconfirmed():
+    placer, old, p = await unprotected_close_fixture((5896,), (5918, "Submitted"))
+    with pytest.raises(RollBlocked, match="not confirmed"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_several_undecided_cached_take_profits_still_need_reconciliation():
+    placer, old, p = await unprotected_close_fixture(
+        (5896,), (5918, "Submitted"), (5931, "PendingCancel")
+    )
+    with pytest.raises(RollBlocked, match="Multiple take-profit"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["Inactive", "Cancelled", "ApiCancelled"])
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_take_profits_ib_rejected_do_not_block_whatever_status_they_end_in(
+    status, attempts
+):
+    # IB reports a rejected order as Inactive; ib_async alone marks it Cancelled.
+    rejected = [(5896 + n, status) for n in range(attempts)]
+    placer, old, p = await unprotected_close_fixture(*rejected)
+    await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_called_once_with(p.contract, p.order)
+
+
+async def test_the_take_profit_on_record_must_be_confirmed_cancelled_not_inactive():
+    placer, old, p = await close_fixture()
+    placer.ib.trades.return_value = [native_tp(placer, old, status="Inactive")]
+    with pytest.raises(RollBlocked, match="not confirmed"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_a_single_executed_take_profit_blocks_a_lot_without_one_on_record():
+    placer, old, p = await unprotected_close_fixture((5896, "Cancelled", 0.5))
+    with pytest.raises(RollBlocked, match="executions"):
+        await submit_prepared_order(placer, old, p)
+    placer.ib.placeOrder.assert_not_called()
+
+
+def sibling_order(p, ref="TastyAgent_TP_7_abc", client_id=55, order_id=77):
+    """Another lot's working order that sells the option this close buys back."""
+    order = LimitOrder(
+        "SELL", 1, -1, orderId=order_id, clientId=client_id, orderRef=ref, account="paper"
+    )
+    bought_back = p.contract.comboLegs[0].conId
+    contract = Contract(
+        secType="BAG",
+        symbol="AVGO",
+        comboLegs=[ComboLeg(conId=bought_back, ratio=1, action="BUY")],
+    )
+    return Trade(contract, order, OrderStatus(status="Submitted", filled=0))
+
+
+def confirm_cancels(placer, *orders):
+    """Let the test broker confirm each cancel and drop the order from its book."""
+    book = list(orders)
+    placer.ib.reqAllOpenOrdersAsync.side_effect = lambda: list(book)
+
+    def cancel(order):
+        cancelled = next(t for t in book if t.order is order)
+        cancelled.orderStatus.status = "Cancelled"
+        book.remove(cancelled)
+
+    placer.ib.cancelOrder.side_effect = cancel
+
+
+async def test_other_lots_take_profit_in_the_way_is_suspended_before_the_close():
+    placer, old, p = await close_fixture()
+    own, sibling = native_tp(placer, old), sibling_order(p)
+    confirm_cancels(placer, own, sibling)
+    suspended = []
+
+    await submit_prepared_order(
+        placer, old, p, on_sibling_tp_cancelled=suspended.append
+    )
+
+    cancelled = [call.args[0] for call in placer.ib.cancelOrder.call_args_list]
+    assert cancelled == [sibling.order, own.order]
+    assert suspended == [sibling]
+    placer.ib.placeOrder.assert_called_once_with(p.contract, p.order)
+
+
+async def test_close_is_not_sent_while_the_other_lots_cancel_is_unconfirmed():
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    placer.ib.reqAllOpenOrdersAsync.return_value = [sibling_order(p)]
+    suspended = []
+
+    with pytest.raises(RollBlocked, match="another lot"):
+        await submit_prepared_order(
+            placer, old, p, timeout=0.005, on_sibling_tp_cancelled=suspended.append
+        )
+
+    placer.ib.cancelOrder.assert_called_once()
+    assert suspended == []
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_other_lots_take_profit_filling_during_the_cancel_stops_the_close():
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    sibling = sibling_order(p)
+    placer.ib.reqAllOpenOrdersAsync.return_value = [sibling]
+    placer.ib.cancelOrder.side_effect = lambda _: setattr(
+        sibling.orderStatus, "filled", 1
+    )
+
+    with pytest.raises(RollBlocked, match="another lot"):
+        await submit_prepared_order(placer, old, p, timeout=0.005)
+
+    placer.ib.placeOrder.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "ref,client_id",
+    [
+        ("TastyAgent_CLOSE_7_abc", 55),  # another lot's own exit must run its course
+        ("TastyAgent_TP_7_abc", 56),  # placed by a client we cannot cancel for
+        ("TomCopy_7", 55),  # not a take-profit of ours
+    ],
+)
+async def test_only_our_own_take_profits_are_suspended(ref, client_id):
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    placer.ib.reqAllOpenOrdersAsync.return_value = [sibling_order(p, ref, client_id)]
+
+    with pytest.raises(RollBlocked, match="Conflicting"):
+        await submit_prepared_order(placer, old, p)
+
+    placer.ib.cancelOrder.assert_not_called()
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_own_take_profit_is_kept_when_the_other_lots_cancel_is_unconfirmed():
+    placer, old, p = await close_fixture()
+    own, sibling = native_tp(placer, old), sibling_order(p)
+    placer.ib.reqAllOpenOrdersAsync.return_value = [own, sibling]
+
+    with pytest.raises(RollBlocked, match="another lot"):
+        await submit_prepared_order(placer, old, p, timeout=0.005)
+
+    placer.ib.cancelOrder.assert_called_once_with(sibling.order)
+    assert own.orderStatus.status == "Submitted"
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_a_confirmed_cancel_is_reported_even_when_another_one_fails():
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    prompt, slow = sibling_order(p, order_id=77), sibling_order(p, order_id=78)
+    placer.ib.reqAllOpenOrdersAsync.return_value = [prompt, slow]
+
+    def cancel(order):
+        if order is prompt.order:
+            prompt.orderStatus.status = "Cancelled"
+
+    placer.ib.cancelOrder.side_effect = cancel
+    reported = []
+
+    with pytest.raises(RollBlocked, match="another lot"):
+        await submit_prepared_order(
+            placer, old, p, timeout=0.005, on_sibling_tp_cancelled=reported.append
+        )
+
+    assert reported == [prompt]
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_a_take_profit_of_a_lot_the_cycle_does_not_manage_is_not_suspended():
+    placer, old, p = await close_fixture()
+    old.tp_order_id = None
+    placer.ib.reqAllOpenOrdersAsync.return_value = [sibling_order(p)]
+
+    with pytest.raises(RollBlocked, match="Conflicting"):
+        await submit_prepared_order(placer, old, p, may_suspend=lambda _: False)
+
+    placer.ib.cancelOrder.assert_not_called()
+    placer.ib.placeOrder.assert_not_called()
+
+
+async def test_cancel_take_profit_returns_the_order_once_ib_confirms():
+    placer, old, _ = await close_fixture()
+    tp = native_tp(placer, old)
+    confirm_cancels(placer, tp)
+
+    assert await cancel_take_profit(placer, old, "paper") is tp
+    placer.ib.cancelOrder.assert_called_once_with(tp.order)
+
+
+async def test_cancel_take_profit_without_a_working_one_cancels_nothing():
+    placer, old, _ = await close_fixture()
+
+    assert await cancel_take_profit(placer, old, "paper") is None
+    placer.ib.cancelOrder.assert_not_called()
+
+
+async def test_cancel_take_profit_reports_an_unconfirmed_cancel():
+    placer, old, _ = await close_fixture()
+    placer.ib.reqAllOpenOrdersAsync.return_value = [native_tp(placer, old)]
+
+    with pytest.raises(RollBlocked, match="unconfirmed"):
+        await cancel_take_profit(placer, old, "paper", timeout=0.005)
+
+
+async def test_cancel_take_profit_returns_one_that_fills_instead():
+    placer, old, _ = await close_fixture()
+    tp = native_tp(placer, old)
+    placer.ib.reqAllOpenOrdersAsync.return_value = [tp]
+    placer.ib.cancelOrder.side_effect = lambda _: setattr(
+        tp.orderStatus, "status", "Filled"
+    )
+
+    assert await cancel_take_profit(placer, old, "paper") is tp
 
 
 async def test_invalid_price_and_noop_and_out_with_too_many_legs_are_rejected_before_cancel():

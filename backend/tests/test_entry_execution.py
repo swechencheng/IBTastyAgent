@@ -5,7 +5,15 @@ from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from ib_async import IB, CommissionReport, Execution, Fill, OrderStatus
+from ib_async import (
+    IB,
+    CommissionReport,
+    Execution,
+    Fill,
+    LimitOrder,
+    Option,
+    OrderStatus,
+)
 from ib_async import Trade as BrokerTrade
 from sqlalchemy import select
 
@@ -21,9 +29,11 @@ from tastyagent.execution.entry_watch import ENTRY_CHECK_AFTER
 from tastyagent.execution.executor import Executor
 from tastyagent.execution.reconciliation import (
     bind_order,
+    broker_account,
     prepare_order,
     reconcile_broker_activity,
 )
+from tastyagent.execution.tp_suspension import resume, suspend
 from tastyagent.ibkr import placer as placer_module
 from tastyagent.ibkr.placer import IBKRPlacer
 from tastyagent.models import Action, OptionType, Strategy
@@ -258,6 +268,135 @@ async def test_unacknowledged_tp_is_never_submitted_twice(mock_client):
         await placer.attach_take_profit(trade)
     assert await placer.attach_take_profit(trade) is None
     assert mock_client.trading_ib.placeOrder.call_count == 1
+
+
+# conId the test broker gives the 100 call the lot is short; its exit buys it back.
+SHORT_CALL = 10001
+
+
+def number_contracts(client):
+    """Let qualification give each option a conId: its strike in cents, calls odd."""
+
+    async def qualify(*contracts):
+        for c in contracts:
+            c.conId = int(c.strike * 100) + (c.right == "C")
+        return list(contracts)
+
+    client.trading_ib.qualifyContractsAsync.side_effect = qualify
+
+
+def resting(client, con_id, action, order_id=2781):
+    """Another lot's order that already works one of the contracts."""
+    order = LimitOrder(
+        action,
+        1,
+        1.0,
+        orderId=order_id,
+        clientId=55,
+        orderRef=f"TastyAgent_TP_56_{order_id}",
+        account=broker_account(client),
+    )
+    return BrokerTrade(Option(conId=con_id), order, OrderStatus(status="Submitted"))
+
+
+def open_lot_awaiting_take_profit(client):
+    ledger, trade = setup_lot()
+    trade.execution_verified = True
+    ledger.mark_open(trade)
+    number_contracts(client)
+    return ledger, trade, mock_submissions(client)
+
+
+def blocked_events(ledger):
+    return [
+        e.detail
+        for e in ledger.s.scalars(
+            select(TradeEvent)
+            .where(TradeEvent.kind == "tp_blocked")
+            .order_by(TradeEvent.id)
+        )
+    ]
+
+
+async def test_take_profit_is_not_sent_against_an_opposite_working_order(mock_client):
+    ledger, trade, orders = open_lot_awaiting_take_profit(mock_client)
+    mock_client.trading_ib.reqAllOpenOrdersAsync.return_value = [
+        resting(mock_client, SHORT_CALL, "SELL")
+    ]
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    assert await placer.attach_take_profit(trade) is None
+
+    assert orders == []
+    assert trade.tp_order_id is None
+    assert ledger.s.scalars(select(ExecutionOrder)).all() == []
+    (detail,) = blocked_events(ledger)
+    assert "2781" in detail
+
+
+async def test_take_profit_conflict_is_reported_once_per_opposing_order(mock_client):
+    ledger, trade, _ = open_lot_awaiting_take_profit(mock_client)
+    ib = mock_client.trading_ib
+    ib.reqAllOpenOrdersAsync.return_value = [resting(mock_client, SHORT_CALL, "SELL")]
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    await placer.attach_take_profit(trade)
+    await placer.attach_take_profit(trade)
+    ib.reqAllOpenOrdersAsync.return_value = [
+        resting(mock_client, SHORT_CALL, "SELL", order_id=2999)
+    ]
+    await placer.attach_take_profit(trade)
+
+    first, second = blocked_events(ledger)
+    assert "2781" in first and "2999" in second
+
+
+async def test_take_profit_rests_next_to_a_working_order_on_the_same_side(mock_client):
+    ledger, trade, orders = open_lot_awaiting_take_profit(mock_client)
+    mock_client.trading_ib.reqAllOpenOrdersAsync.return_value = [
+        resting(mock_client, SHORT_CALL, "BUY")
+    ]
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    assert await placer.attach_take_profit(trade) == str(orders[-1].order.orderId)
+    assert blocked_events(ledger) == []
+
+
+async def test_take_profit_is_sent_when_working_orders_cannot_be_listed(mock_client):
+    _, trade, orders = open_lot_awaiting_take_profit(mock_client)
+    mock_client.trading_ib.reqAllOpenOrdersAsync.side_effect = ConnectionError("down")
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    assert await placer.attach_take_profit(trade) == str(orders[-1].order.orderId)
+
+
+async def test_take_profit_is_not_attached_while_the_operator_holds_it(mock_client):
+    ledger, trade, orders = open_lot_awaiting_take_profit(mock_client)
+    suspend(ledger, trade, 15)
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    assert await placer.attach_take_profit(trade) is None
+    assert orders == []
+
+    resume(ledger, trade)
+    assert await placer.attach_take_profit(trade) == str(orders[-1].order.orderId)
+
+
+async def test_entry_is_not_walked_against_an_opposite_working_order(mock_client):
+    ledger, trade = setup_lot()
+    orders = mock_submissions(mock_client)
+    number_contracts(mock_client)
+    # Another lot's take-profit buys back the 100 call this entry would sell.
+    mock_client.trading_ib.reqAllOpenOrdersAsync.return_value = [
+        resting(mock_client, SHORT_CALL, "BUY")
+    ]
+    placer = IBKRPlacer(mock_client, walk_interval=0)
+
+    out = await Executor(ledger, TradingMode.SANDBOX, placer)._place(trade)
+
+    assert out.action == "error" and "2781" in out.detail
+    assert orders == []
+    assert trade.status is not TradeStatus.OPEN
 
 
 def execution_of(placed, quantity, exec_id="execution-late"):

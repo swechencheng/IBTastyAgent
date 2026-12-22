@@ -326,3 +326,14 @@ class ResetSandboxOut(BaseModel):
     trades_deleted: int
     decisions_deleted: int
     orders_cancelled: int
+    archive_path: str | None = None
+
+
+class TakeProfitHoldOut(BaseModel):
+    """State of an operator hold on one lot's take-profit."""
+
+    trade_id: int
+    suspended_until: datetime | None
+    cancelled_order_id: str | None = None
+    tp_order_id: str | None = None
+    message: str

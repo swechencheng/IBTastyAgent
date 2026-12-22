@@ -20,7 +20,7 @@ from ib_async import IB, Contract, LimitOrder, Option
 from sqlalchemy import select, update
 from sqlalchemy.orm import object_session
 
-from ..db.models import ExecutionOrder, Trade, TradeLeg, TradeStatus
+from ..db.models import ExecutionOrder, Trade, TradeEvent, TradeLeg, TradeStatus
 from ..execution.executor import EntryUnfilledError
 from ..execution.reconciliation import (
     bind_order,
@@ -28,19 +28,22 @@ from ..execution.reconciliation import (
     prepare_order,
     reconcile_broker_activity,
 )
+from ..execution.tp_suspension import suspended_until
 from ..models import Strategy
 from ..portfolio.ledger import Ledger
 from ..scheduler import is_market_open
 from ..settings import MAX_WALK_INTERVAL_SECONDS
 from ..strategy.guardrails import entry_width_ratio
 from ..strategy.sizing import minimum_entry_credit
-from .client import IBKRClient
+from .client import IBKRClient, order_lookup_lock
+from .order_sides import leg_sides, opposing_orders
 from .orders import (
     build_closing_tp_order,
     build_manual_close_order,
     build_opening_credit_order,
     build_trade_contract,
     check_margin_preflight,
+    closing_tp_action,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,8 @@ EXECUTION_POLL_SECONDS = 0.5
 # How long the walk waits for IB to confirm a cancel before it stops pricing and
 # leaves the order to reconciliation. Sandbox cancels took up to 15 s to confirm.
 CANCEL_CONFIRM_TIMEOUT_SECONDS = 60
+# How long one request for the account's working orders may take.
+ORDER_LOOKUP_TIMEOUT_SECONDS = 8.0
 
 _LEG_ACTION_MAP = {
     "sell_to_open": "SELL",
@@ -298,6 +303,17 @@ class IBKRPlacer:
         preflight_order = _make_open_order(min_credit)
         await check_margin_preflight(self.ib, contract, preflight_order)
 
+        # 4a. IB refuses an order on the other side of a working one on the same
+        # option contract, whichever lot or strategy placed it. Do not start a
+        # walk that can only be rejected.
+        blockers = await self._orders_opposing(contract, preflight_order.action, account)
+        if blockers:
+            named = ", ".join(str(t.order.orderId) for t in blockers)
+            raise RuntimeError(
+                f"Entry refused: working order {named} is on the other side of"
+                " one of its contracts"
+            )
+
         # 4b. Live Cushion Guard check
         is_live = getattr(self.client.settings.mode, "is_live", False)
         if is_live:
@@ -462,6 +478,48 @@ class IBKRPlacer:
         finally:
             self.ib.errorEvent -= _on_error
 
+    async def _orders_opposing(
+        self, contract: Contract, action: str, account: str
+    ) -> list:
+        """Working orders that would make IB refuse this order (error 201)."""
+        try:
+            async with order_lookup_lock():
+                working = await asyncio.wait_for(
+                    self.ib.reqAllOpenOrdersAsync(), ORDER_LOOKUP_TIMEOUT_SECONDS
+                )
+        except (TimeoutError, ConnectionError, OSError) as err:
+            # Not knowing is no reason to leave a lot unprotected: IB still decides.
+            logger.warning(
+                "Could not list working orders before a take-profit: %r", err
+            )
+            return []
+        return opposing_orders(working, leg_sides(contract, action), account)
+
+    @staticmethod
+    def _report_blocked_take_profit(
+        ledger: Ledger | None, trade: Trade, blockers: list
+    ) -> None:
+        """Say once per set of opposing orders why the lot has no take-profit."""
+        named = ", ".join(
+            f"{t.order.orderId} ({t.order.orderRef or 'no reference'})"
+            for t in blockers
+        )
+        detail = (
+            f"Take-profit not placed: working order {named} trades one of its"
+            " contracts the other way, and IB allows one side per option contract"
+        )
+        logger.warning("Trade #%s: %s", trade.id, detail)
+        if ledger is None:
+            return
+        last = ledger.s.scalar(
+            select(TradeEvent.detail)
+            .where(TradeEvent.trade_id == trade.id, TradeEvent.kind == "tp_blocked")
+            .order_by(TradeEvent.id.desc())
+            .limit(1)
+        )
+        if last != detail:
+            ledger.record_event(trade, "tp_blocked", detail)
+
     async def attach_take_profit(self, trade: Trade) -> str | None:
         """Attach one GTC exit to a confirmed lot, reserving it before submission."""
         if not self.attach_tp or not trade.contracts or trade.entry_credit <= 0:
@@ -471,12 +529,25 @@ class IBKRPlacer:
         session = object_session(trade)
         if session is not None and (trade.status != TradeStatus.OPEN or not trade.execution_verified):
             return None
+        hold = suspended_until(session, trade.id) if session is not None else None
+        if hold is not None:
+            logger.info(
+                "Take-profit of trade %s is on hold until %s", trade.id, hold.isoformat()
+            )
+            return None
         account = broker_account(self.client)
         if session is not None and not account:
             raise RuntimeError("Cannot attach a TP without a broker account")
         contract, is_combo, single_leg_action = await self._prepare_contract(trade)
-        tp_ref = f"TastyAgent_TP_{trade.id}"
         ledger = Ledger(session) if session is not None else None
+        closing = closing_tp_action(
+            is_combo=is_combo, single_leg_open_action=single_leg_action
+        )
+        blockers = await self._orders_opposing(contract, closing, account)
+        if blockers:
+            self._report_blocked_take_profit(ledger, trade, blockers)
+            return None
+        tp_ref = f"TastyAgent_TP_{trade.id}"
         tp_intent = None
         if ledger:
             # Serialize protection against concurrent repair and management, rechecking
