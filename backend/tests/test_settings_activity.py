@@ -153,6 +153,43 @@ def test_settings_reject_invalid_iron_condor_vix_limit(invalid):
     assert c.get("/api/settings").json()["strategy"]["max_iron_condor_entry_vix"] == 25.0
 
 
+def test_untested_roll_minimum_gain_is_persisted_and_reloaded(tmp_path, monkeypatch):
+    from tastyagent.settings import load_settings
+
+    env_key = "TASTYAGENT_UNTESTED_ROLL_MIN_DELTA_GAIN"
+    monkeypatch.setenv(env_key, "0.03")
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    app = create_app(factory(), Runtime(mode=TradingMode.SANDBOX), env_file=env_file)
+    c = TestClient(app)
+
+    updated = c.put(
+        "/api/settings", json={"strategy": {"untested_roll_min_delta_gain": 0.08}}
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["strategy"]["untested_roll_min_delta_gain"] == 0.08
+    assert f"{env_key}=0.08" in env_file.read_text()
+    # Exercise the persisted file even though PUT also updates the process env.
+    monkeypatch.delenv(env_key)
+    assert load_settings().strategy_params().untested_roll_min_delta_gain == 0.08
+
+
+@pytest.mark.parametrize("invalid", [0, -0.01, "nan", "inf", 5])
+def test_settings_reject_invalid_untested_roll_minimum_gain(invalid):
+    c = client()
+
+    response = c.put(
+        "/api/settings", json={"strategy": {"untested_roll_min_delta_gain": invalid}}
+    )
+
+    assert response.status_code == 400
+    assert (
+        c.get("/api/settings").json()["strategy"]["untested_roll_min_delta_gain"]
+        == 0.03
+    )
+
+
 def test_activity_feed():
     sf = factory()
     lg = Ledger(sf())

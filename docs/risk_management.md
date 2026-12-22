@@ -171,6 +171,7 @@ When a short option leg's absolute delta reaches or exceeds **0.45** (`tested_de
 * **The Strict No-Inversion Rule**: $\text{New Put Strike} \lt \text{Short Call Strike} \quad \text{and} \quad \text{New Call Strike} \gt \text{Short Put Strike}$
   - The agent **strictly forbids inverted strangles** (where put strike exceeds call strike), ensuring positive theta and avoiding double-sided intrinsic exposure.
 * **Hold Fallback**: If rolling the untested leg does not generate a net credit, the agent does **NOT** force a close. It holds the trade (`ExitOutcome: hold`, `"no credit roll; holding"`), waiting for 21 DTE.
+* **Decay Requirement (no creeping)**: The untested leg is rolled only when the move brings its delta at least **0.03** (`untested_roll_min_delta_gain`) closer to the ~18Δ target than the strike already held. The replacement is always a strike closer to spot, so without this rule the leg would be walked one strike closer on every cycle for as long as the other side stays tested. A leg that already sits at the target is left alone and shows up as the usual hold (`"no credit roll; holding"`). The held short legs are always quoted, however far the underlying has moved away from them; if a delta is still missing, the roll is not evaluated and the cycle reports an error for the position instead of a quiet hold.
 
 ### 7.2. Iron Condor Defense: Roll Untested Vertical Spread Inward
 * **Concept**: An Iron Condor consists of two vertical credit spreads. The safe, decayed spread is rolled inward to collect additional credit.
@@ -179,6 +180,7 @@ When a short option leg's absolute delta reaches or exceeds **0.45** (`tested_de
   - **Width Preservation**: Move the long protective wing in exact tandem to preserve the original spread width: $\text{New Long Strike} = \text{New Short Strike} \pm \text{Original Width}$.
   - **No-Inversion Rule**: Short put strike must remain below short call strike.
 * **Credit Requirement & Hold Fallback**: Must collect a net credit. If wide bid-ask spreads prevent a credit roll, the agent emits **HOLD** (`"no credit roll; holding"`).
+* **Decay Requirement**: Same rule as 7.1. The untested spread is moved only when its short strike gets at least **0.03** closer in delta to the ~18Δ target, so a spread that was already rolled in stays where it is.
 
 ### 7.3. Single Vertical Spreads & Naked Options: Firm Hold Policy
 * **Single Vertical Spreads (Put/Call Credit Spread)**:

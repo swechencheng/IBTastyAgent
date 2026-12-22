@@ -3,7 +3,8 @@
 Decision order (first match wins):
   1. Take profit   -> CLOSE   (50% max profit, or an ahead-of-pace milestone)
   2. Manage DTE    -> ROLL out (close the cycle at <= manage_dte [default 14], reopen ~45 DTE for a credit)
-  3. Tested        -> ROLL the untested side toward the money for a credit (basis reduction)
+  3. Tested        -> ROLL the untested side toward the money for a credit (basis reduction);
+                      the roll is only built when worthwhile (``strategy/untested_roll.py``)
   4. Hard stop     -> CLOSE   (only if enabled; off by default — tastytrade manages, not stops)
   5. otherwise     -> HOLD
 

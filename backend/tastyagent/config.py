@@ -71,6 +71,10 @@ class StrategyParams:
     take_profit_pct: float = 0.50  # manage winners at 50% of max profit
     manage_dte: int = 14  # roll out / manage at 14 DTE (gives recovery room vs 21 DTE)
     tested_delta_threshold: float = 0.45  # short-leg |delta| that counts as "tested"
+    # Roll the untested side only when that moves its short delta at least this much closer to
+    # target_short_delta. A leg already at target is left alone instead of creeping in a strike
+    # per cycle for as long as the other side stays tested. Must stay below target_short_delta.
+    untested_roll_min_delta_gain: float = 0.03
     use_hard_stop: bool = (
         False  # tastytrade leans on management, not stops; off by default
     )
@@ -111,6 +115,16 @@ class StrategyParams:
             raise ValueError(
                 f"spread_max_short_leg_delta ({self.spread_max_short_leg_delta}) must be strictly "
                 f"less than tested_delta_threshold ({self.tested_delta_threshold})"
+            )
+        # No roll can gain more than the target delta itself, so a larger minimum would switch
+        # the untested-side defence off without saying so.
+        if (
+            not isfinite(self.untested_roll_min_delta_gain)
+            or not 0 < self.untested_roll_min_delta_gain < self.target_short_delta
+        ):
+            raise ValueError(
+                f"untested_roll_min_delta_gain ({self.untested_roll_min_delta_gain}) must be "
+                f"positive and less than target_short_delta ({self.target_short_delta})"
             )
 
 

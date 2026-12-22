@@ -16,7 +16,7 @@ from typing import Optional
 from ib_async import Option
 from sqlalchemy.orm import Session
 
-from .config import TradingMode
+from .config import StrategyParams, TradingMode
 from .db.models import Trade, TradeLeg
 from .decision.context import DEFAULT_WATCHLIST, gather_context, rank_universe
 from .decision.orchestrator import PortfolioInput, run_cycle
@@ -66,6 +66,7 @@ from .risk.entry import (
     detailed_account_exposure,
 )
 from .risk.session import account_modes, session_losses, unverified_symbols, unverified_trades
+from .strategy import untested_roll
 from .strategy.exits import RollKind
 from .strategy.guardrails import (
     INDEX_OR_ETF_SYMBOLS,
@@ -228,6 +229,76 @@ def _match_contract_strike(
     return min(
         options, key=lambda o: abs(float(o.strike) - target_strike), default=None
     )
+
+
+def _snapshot_delta(snaps: dict, option: Option | None) -> float | None:
+    snap = snaps.get(option.conId) if option is not None else None
+    return snap.delta if snap is not None else None
+
+
+def _is_held_short(contract: Option, short_put: TradeLeg, short_call: TradeLeg) -> bool:
+    held = short_put if contract.right == "P" else short_call
+    return round(float(contract.strike), 2) == round(float(held.strike), 2)
+
+
+def _untested_roll_is_worthwhile(
+    trade: Trade,
+    same_right_contracts: list[Option],
+    held_strike: float,
+    replacement: Option,
+    snaps: dict,
+    params: StrategyParams,
+) -> bool:
+    """Whether moving the untested short leg to ``replacement`` is worth an order.
+
+    The replacement is always closer to the money than the strike held, so without this check
+    the leg moves a strike closer on every cycle while the other side stays tested. Raises
+    RollBlocked when a delta is missing: that is a data problem to surface, not a quiet hold.
+    """
+    held = next(
+        (
+            o
+            for o in same_right_contracts
+            if round(float(o.strike), 2) == round(held_strike, 2)
+        ),
+        None,
+    )
+    held_delta = _snapshot_delta(snaps, held)
+    new_delta = _snapshot_delta(snaps, replacement)
+    target = params.target_short_delta
+    if untested_roll.delta_gain(held_delta, new_delta, target) is None:
+        reason = (
+            f"No delta for the held short {replacement.right} {held_strike:g} or its "
+            f"replacement {replacement.strike:g}; cannot tell whether rolling the "
+            "untested side is worthwhile"
+        )
+        logger.warning(
+            "Untested-side roll for %s #%s not evaluated: %s",
+            trade.symbol,
+            trade.id,
+            reason,
+        )
+        raise roll_orders.RollBlocked(reason)
+    if untested_roll.is_worthwhile(
+        held_delta,
+        new_delta,
+        target_delta=target,
+        min_gain=params.untested_roll_min_delta_gain,
+    ):
+        return True
+    logger.info(
+        "Untested-side roll skipped for %s #%s: moving the short strike %s (delta %s) to %s "
+        "(delta %s) is not at least %.2f closer to the %.2f target",
+        trade.symbol,
+        trade.id,
+        held_strike,
+        held_delta,
+        replacement.strike,
+        new_delta,
+        params.untested_roll_min_delta_gain,
+        target,
+    )
+    return False
 
 
 def _build_same_strike_roll_out(
@@ -575,9 +646,12 @@ async def _build_roll_candidate(
             contracts = []
 
         if not contracts:
+            # The held short strikes are qualified too: the roll decision needs their quotes
+            # however far the underlying has moved away from them.
+            fallback_strikes = sorted({*eligible_strikes, sp_leg.strike, sc_leg.strike})
             contracts = [
                 Option(sym, exp_str, s, r, "SMART", currency="USD")
-                for s in eligible_strikes
+                for s in fallback_strikes
                 for r in ("P", "C")
             ]
             await client.data_ib.qualifyContractsAsync(*contracts)
@@ -587,9 +661,12 @@ async def _build_roll_candidate(
             return None
 
         lo_rel, hi_rel = underlying * 0.70, underlying * 1.30
-        relevant_contracts = [
-            c for c in contracts if lo_rel <= c.strike <= hi_rel
-        ] or contracts
+        held_shorts = [c for c in contracts if _is_held_short(c, sp_leg, sc_leg)]
+        others = [c for c in contracts if not _is_held_short(c, sp_leg, sc_leg)]
+        nearby = [c for c in others if lo_rel <= c.strike <= hi_rel] or others
+        # Held shorts first and always: a leg the underlying has left far behind is the one
+        # most worth rolling, and a market data line limit must not starve its quote.
+        relevant_contracts = held_shorts + nearby
         snaps = await snapshot_options(client.data_ib, relevant_contracts, timeout=8.0)
 
         puts = [c for c in relevant_contracts if c.right == "P"]
@@ -613,6 +690,10 @@ async def _build_roll_candidate(
             ]
             new_sp = select_by_delta(eligible_puts, snaps, params.target_short_delta)
             if not new_sp:
+                return None
+            if not _untested_roll_is_worthwhile(
+                trade, puts, sp_leg.strike, new_sp, snaps, params
+            ):
                 return None
 
             cs_candidates = [
@@ -666,6 +747,10 @@ async def _build_roll_candidate(
             ]
             new_sc = select_by_delta(eligible_calls, snaps, params.target_short_delta)
             if not new_sc:
+                return None
+            if not _untested_roll_is_worthwhile(
+                trade, calls, sc_leg.strike, new_sc, snaps, params
+            ):
                 return None
 
             ps_candidates = [

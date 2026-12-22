@@ -64,6 +64,7 @@ class _StrategyEnv(BaseSettings):
     take_profit_pct: float | None = None
     manage_dte: int | None = None
     tested_delta_threshold: float | None = None
+    untested_roll_min_delta_gain: float | None = None
     use_hard_stop: bool | None = None
     stop_loss_multiple: float | None = None
 
